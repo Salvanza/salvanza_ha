@@ -1,6 +1,6 @@
 {
   "domain": "salvanza_pbs_backup",
-  "name": "Salvanza PBS Backup",
+  "name": "Salvanza Home Assistant Connector for Proxmox Backup Server",
   "codeowners": ["@mjb-is"],
   "config_flow": true,
   "dependencies": ["backup"],

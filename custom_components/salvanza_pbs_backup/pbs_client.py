@@ -1,11 +1,11 @@
-"""A small asyncio client for the Proxmox Backup Server backup/reader protocols.
+"""A small asyncio client for the Proxmox Backup Server backup and reader protocols.
 
-Pure Python (aiohttp for the plain REST calls, h2 for the HTTP/2 protocol that
-PBS switches to after an HTTP/1.1 Upgrade), so it runs on every Home Assistant
-installation type and CPU.
+Pure Python (aiohttp for the plain REST calls, h2 for the HTTP/2 that PBS switches
+to after an HTTP/1.1 Upgrade), so it runs on every Home Assistant installation type
+and CPU.
 
-What it does: store one opaque byte stream as a fixed-index image archive in a
-snapshot, list snapshots, read a stream back, delete a snapshot.
+It stores one opaque byte stream of known size as a fixed-index image archive in a
+snapshot, lists snapshots, reads a stream back and deletes a snapshot.
 """
 
 from __future__ import annotations
@@ -13,13 +13,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import ssl
 import struct
 import time
 import zlib
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode
 
 import aiohttp
 import h2.config
@@ -28,8 +29,14 @@ import h2.events
 import h2.exceptions
 
 CHUNK_SIZE = 4 * 1024 * 1024
+UPLOAD_PARALLEL = 4  # chunks in flight at once (4 x 4 MiB held in memory, twice)
+DOWNLOAD_PARALLEL = 4
+REQUEST_TIMEOUT = 900  # seconds one request may take (a 4 MiB chunk on a very slow link)
+IDLE_LIMIT = 120  # seconds of silence from PBS, with requests waiting, before the link is dead
+PING_EVERY = 30
 BLOB_UNCOMPRESSED = bytes([66, 171, 56, 7, 190, 131, 112, 161])
 BLOB_COMPRESSED = bytes([49, 185, 88, 66, 111, 182, 163, 127])
+FIDX_MAGIC = bytes([47, 127, 65, 237, 145, 253, 15, 205])
 ARCHIVE_NAME = "backup.img.fidx"
 META_BLOB = "ha-backup.json.blob"
 MANIFEST_BLOB = "index.json.blob"
@@ -40,11 +47,15 @@ class PbsError(Exception):
 
 
 class PbsAuthError(PbsError):
-    """Login refused."""
+    """Login refused, or no permission."""
 
 
 class PbsNotFound(PbsError):
-    """Snapshot or archive does not exist."""
+    """Snapshot, archive or datastore does not exist."""
+
+
+class PbsConnectionLost(PbsError):
+    """The connection to PBS broke or went silent. A running session cannot be resumed."""
 
 
 @dataclass(frozen=True)
@@ -54,7 +65,7 @@ class PbsConfig:
     datastore: str
     auth_id: str  # user@realm!tokenname
     secret: str
-    fingerprint: str | None = None  # sha256, colon or plain hex; None = system CAs
+    fingerprint: str | None = None  # sha256, colon separated or plain hex; None = system CAs
     namespace: str = ""
     backup_id: str = "homeassistant"
     verify_tls: bool = True
@@ -68,16 +79,25 @@ class PbsConfig:
         return f"PBSAPIToken={self.auth_id}:{self.secret}"
 
 
-def _ssl_context(cfg: PbsConfig) -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    if cfg.fingerprint:
-        # Pinned: the certificate is checked by fingerprint, not by CA chain.
+def _plain_hex(fp: str) -> str:
+    return fp.replace(":", "").strip().lower()
+
+
+def _ssl_context_sync(cfg: PbsConfig) -> ssl.SSLContext:
+    if cfg.fingerprint or not cfg.verify_tls:
+        # Pinned by fingerprint (checked after connecting) or explicitly unverified:
+        # no CA bundle is needed, so nothing blocks loading one.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    elif not cfg.verify_tls:
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+        return ctx
+    return ssl.create_default_context()
+
+
+async def _ssl_context(cfg: PbsConfig) -> ssl.SSLContext:
+    if cfg.fingerprint or not cfg.verify_tls:
+        return _ssl_context_sync(cfg)
+    return await asyncio.to_thread(_ssl_context_sync, cfg)
 
 
 def _check_fingerprint(cfg: PbsConfig, writer: asyncio.StreamWriter) -> None:
@@ -85,14 +105,13 @@ def _check_fingerprint(cfg: PbsConfig, writer: asyncio.StreamWriter) -> None:
         return
     der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
     got = hashlib.sha256(der).hexdigest()
-    want = cfg.fingerprint.replace(":", "").lower()
-    if got != want:
-        raise PbsError(f"certificate fingerprint mismatch (server has {got})")
+    if got != _plain_hex(cfg.fingerprint):
+        raise PbsError(f"the server certificate does not match the pinned fingerprint (it has {got})")
 
 
 async def fetch_fingerprint(host: str, port: int) -> str:
     """The server certificate's SHA-256 fingerprint, colon separated, as PBS shows it."""
-    ctx = ssl.create_default_context()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     _, writer = await asyncio.open_connection(host, port, ssl=ctx, server_hostname=host)
@@ -110,7 +129,7 @@ def _blob(data: bytes) -> bytes:
 
 def _unblob(raw: bytes) -> bytes:
     if len(raw) < 12:
-        raise PbsError("short blob")
+        raise PbsError("short data blob")
     magic, payload = raw[:8], raw[12:]
     if magic == BLOB_UNCOMPRESSED:
         if struct.unpack("<I", raw[8:12])[0] != zlib.crc32(payload) & 0xFFFFFFFF:
@@ -119,14 +138,21 @@ def _unblob(raw: bytes) -> bytes:
     if magic == BLOB_COMPRESSED:
         try:
             import zstandard  # noqa: PLC0415
-        except ImportError as err:  # pragma: no cover
-            raise PbsError("zstandard needed to read a compressed chunk") from err
+        except ImportError as err:
+            raise PbsError("the zstandard package is needed to read a compressed chunk") from err
         return zstandard.ZstdDecompressor().decompressobj().decompress(payload)
     raise PbsError("encrypted or unknown chunk format (not written by this integration)")
 
 
+def _prepare_chunk(data: bytes) -> tuple[str, bytes]:
+    """Digest and framed form of one chunk; run off the event loop."""
+    return hashlib.sha256(data).hexdigest(), _blob(data)
+
+
 class H2Session:
-    """One PBS protocol session: HTTP/1.1 Upgrade, then HTTP/2 on the same socket."""
+    """One PBS protocol session: HTTP/1.1 Upgrade, then HTTP/2 on the same socket.
+
+    Requests may run concurrently on separate streams."""
 
     def __init__(self, cfg: PbsConfig, protocol: str, path: str, query: dict[str, str]):
         self._cfg = cfg
@@ -139,53 +165,90 @@ class H2Session:
             config=h2.config.H2Configuration(client_side=True, header_encoding="utf-8")
         )
         self._streams: dict[int, dict] = {}
-        self._pump: asyncio.Task | None = None
-        self._window = asyncio.Event()
-        self._lock = asyncio.Lock()  # one request at a time keeps ordering simple
+        self._tasks: list[asyncio.Task] = []
+        self._wake_evt = asyncio.Event()
         self._closed = False
+        self._lost: str | None = None
+        self._last_rx = time.monotonic()
+
+    # ---- connection -------------------------------------------------------
 
     async def open(self) -> None:
         cfg = self._cfg
-        self._reader, self._writer = await asyncio.open_connection(
-            cfg.host, cfg.port, ssl=_ssl_context(cfg), server_hostname=cfg.host
-        )
-        _check_fingerprint(cfg, self._writer)
-        req = (
-            f"GET {self._path}?{urlencode(self._query)} HTTP/1.1\r\n"
-            f"Host: {cfg.host}:{cfg.port}\r\n"
-            f"Authorization: {cfg.auth_header}\r\n"
-            f"Upgrade: {self._protocol}\r\n"
-            "Connection: Upgrade\r\n\r\n"
-        )
-        self._writer.write(req.encode())
-        await self._writer.drain()
-        head = await self._reader.readuntil(b"\r\n\r\n")
-        status_line = head.split(b"\r\n", 1)[0].decode(errors="replace")
-        code = int(status_line.split(" ")[1]) if " " in status_line else 0
-        if code != 101:
-            length = 0
-            for line in head.decode(errors="replace").split("\r\n"):
-                if line.lower().startswith("content-length:"):
-                    length = int(line.split(":", 1)[1])
-            body = await self._reader.readexactly(length) if 0 < length < 8192 else b""
-            if code in (401, 403):
-                raise PbsAuthError(f"{status_line} {body.decode(errors='replace')}")
-            if code == 404:
-                raise PbsNotFound(f"{status_line} {body.decode(errors='replace')}")
-            raise PbsError(f"upgrade refused: {status_line} {body.decode(errors='replace')}")
-        self._conn.initiate_connection()
-        await self._flush()
-        self._pump = asyncio.create_task(self._read_loop())
+        ctx = await _ssl_context(cfg)
+        try:
+            self._reader, self._writer = await asyncio.wait_for(
+                asyncio.open_connection(cfg.host, cfg.port, ssl=ctx, server_hostname=cfg.host), 30
+            )
+        except (OSError, TimeoutError) as err:
+            raise PbsConnectionLost(f"cannot connect to {cfg.host}:{cfg.port}: {err}") from err
+        try:
+            _check_fingerprint(cfg, self._writer)
+            req = (
+                f"GET {self._path}?{urlencode(self._query)} HTTP/1.1\r\n"
+                f"Host: {cfg.host}:{cfg.port}\r\n"
+                f"Authorization: {cfg.auth_header}\r\n"
+                f"Upgrade: {self._protocol}\r\n"
+                "Connection: Upgrade\r\n\r\n"
+            )
+            self._writer.write(req.encode())
+            await self._writer.drain()
+            head = await asyncio.wait_for(self._reader.readuntil(b"\r\n\r\n"), 60)
+            status_line = head.split(b"\r\n", 1)[0].decode(errors="replace")
+            parts = status_line.split(" ")
+            code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            if code != 101:
+                length = 0
+                for line in head.decode(errors="replace").split("\r\n"):
+                    if line.lower().startswith("content-length:"):
+                        length = int(line.split(":", 1)[1])
+                body = b""
+                if 0 < length < 8192:
+                    body = await asyncio.wait_for(self._reader.readexactly(length), 30)
+                text = f"{status_line} {body.decode(errors='replace')}".strip()
+                if code in (401, 403):
+                    raise PbsAuthError(text)
+                if code == 404:
+                    raise PbsNotFound(text)
+                raise PbsError(f"the server refused the backup protocol: {text}")
+            self._conn.initiate_connection()
+            await self._flush()
+        except (asyncio.IncompleteReadError, ConnectionError, TimeoutError, OSError) as err:
+            self._writer.close()
+            raise PbsConnectionLost(f"connection to the server failed: {err}") from err
+        except PbsError:
+            self._writer.close()
+            raise
+        self._tasks = [
+            asyncio.create_task(self._read_loop(), name="pbs-read"),
+            asyncio.create_task(self._watchdog(), name="pbs-watchdog"),
+        ]
 
     async def close(self) -> None:
         self._closed = True
-        if self._pump:
-            self._pump.cancel()
+        for t in self._tasks:
+            t.cancel()
+        for t in self._tasks:
+            try:
+                await t
+            except BaseException:  # noqa: BLE001, S110
+                pass
         try:
             self._writer.close()
             await self._writer.wait_closed()
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S110
             pass
+
+    def _wake(self) -> None:
+        old, self._wake_evt = self._wake_evt, asyncio.Event()
+        old.set()
+
+    def _lose(self, why: str) -> None:
+        if self._lost is None:
+            self._lost = why
+        for st in self._streams.values():
+            st["done"].set()
+        self._wake()
 
     async def _flush(self) -> None:
         data = self._conn.data_to_send()
@@ -198,17 +261,36 @@ class H2Session:
             while True:
                 data = await self._reader.read(65536)
                 if not data:
-                    break
-                events = self._conn.receive_data(data)
-                for ev in events:
+                    self._lose("the server closed the connection")
+                    return
+                self._last_rx = time.monotonic()
+                for ev in self._conn.receive_data(data):
                     self._on_event(ev)
                 await self._flush()
-        except (asyncio.CancelledError, ConnectionError, h2.exceptions.ProtocolError):
-            pass
-        finally:
-            for st in self._streams.values():
-                st["done"].set()
-            self._window.set()
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionError, OSError, h2.exceptions.ProtocolError) as err:
+            self._lose(f"connection error: {err}")
+
+    async def _watchdog(self) -> None:
+        """Ping while idle; call the link dead when PBS has been silent too long."""
+        try:
+            while True:
+                await asyncio.sleep(PING_EVERY)
+                if self._lost:
+                    return
+                try:
+                    self._conn.ping(b"salvanza")
+                    await self._flush()
+                except (ConnectionError, OSError, h2.exceptions.ProtocolError) as err:
+                    self._lose(f"connection error: {err}")
+                    return
+                if self._streams and time.monotonic() - self._last_rx > IDLE_LIMIT:
+                    self._lose(f"nothing from the server for {IDLE_LIMIT} seconds")
+                    self._writer.close()
+                    return
+        except asyncio.CancelledError:
+            raise
 
     def _on_event(self, ev: h2.events.Event) -> None:
         if isinstance(ev, h2.events.ResponseReceived):
@@ -220,16 +302,22 @@ class H2Session:
             if st:
                 st["body"].extend(ev.data)
             self._conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
-        elif isinstance(ev, (h2.events.StreamEnded, h2.events.StreamReset)):
+        elif isinstance(ev, h2.events.StreamEnded):
             st = self._streams.get(ev.stream_id)
             if st:
                 st["done"].set()
-        elif isinstance(ev, (h2.events.WindowUpdated, h2.events.RemoteSettingsChanged)):
-            self._window.set()
-        elif isinstance(ev, h2.events.ConnectionTerminated):
-            for st in self._streams.values():
+        elif isinstance(ev, h2.events.StreamReset):
+            st = self._streams.get(ev.stream_id)
+            if st:
+                st["reset"] = True
                 st["done"].set()
-            self._window.set()
+            self._wake()
+        elif isinstance(ev, (h2.events.WindowUpdated, h2.events.RemoteSettingsChanged)):
+            self._wake()
+        elif isinstance(ev, h2.events.ConnectionTerminated):
+            self._lose(f"the server ended the session (code {ev.error_code})")
+
+    # ---- requests ---------------------------------------------------------
 
     async def request(
         self,
@@ -238,49 +326,66 @@ class H2Session:
         query: dict[str, str] | None = None,
         body: bytes | None = None,
         content_type: str = "application/json; charset=UTF-8",
+        timeout: float = REQUEST_TIMEOUT,
     ) -> bytes:
         """One request; returns the response body, raises PbsError on a non-200."""
-        async with self._lock:
-            target = path + (f"?{urlencode(query)}" if query else "")
-            headers = [
-                (":method", method),
-                (":scheme", "https"),
-                (":authority", f"{self._cfg.host}:{self._cfg.port}"),
-                (":path", target),
-            ]
-            if body is not None:
-                headers += [("content-type", content_type), ("content-length", str(len(body)))]
-            sid = self._conn.get_next_available_stream_id()
-            st = {"status": 0, "body": bytearray(), "done": asyncio.Event()}
-            self._streams[sid] = st
-            self._conn.send_headers(sid, headers, end_stream=body is None)
+        if self._lost:
+            raise PbsConnectionLost(self._lost)
+        target = path + (f"?{urlencode(query)}" if query else "")
+        headers = [
+            (":method", method),
+            (":scheme", "https"),
+            (":authority", f"{self._cfg.host}:{self._cfg.port}"),
+            (":path", target),
+        ]
+        if body is not None:
+            headers += [("content-type", content_type), ("content-length", str(len(body)))]
+        sid = self._conn.get_next_available_stream_id()
+        st = {"status": 0, "body": bytearray(), "done": asyncio.Event(), "reset": False}
+        self._streams[sid] = st
+        try:
+            try:
+                self._conn.send_headers(sid, headers, end_stream=not body)
+                await self._flush()
+                if body:
+                    await asyncio.wait_for(self._send_body(sid, st, body), timeout)
+                await asyncio.wait_for(st["done"].wait(), timeout)
+            except TimeoutError as err:
+                raise PbsConnectionLost(f"{method} {path} timed out after {timeout:.0f} s") from err
+            except (ConnectionError, OSError, h2.exceptions.ProtocolError) as err:
+                self._lose(f"connection error: {err}")
+                raise PbsConnectionLost(self._lost or str(err)) from err
+        finally:
+            self._streams.pop(sid, None)
+        if st["status"] == 0:
+            raise PbsConnectionLost(self._lost or "the stream was reset before an answer")
+        if st["status"] != 200:
+            text = bytes(st["body"]).decode(errors="replace")
+            if st["status"] in (401, 403):
+                raise PbsAuthError(f"HTTP {st['status']}: {text}")
+            if st["status"] == 404:
+                raise PbsNotFound(text)
+            raise PbsError(f"{method} {path} -> HTTP {st['status']}: {text}")
+        return bytes(st["body"])
+
+    async def _send_body(self, sid: int, st: dict, body: bytes) -> None:
+        view = memoryview(body)
+        sent = 0
+        while sent < len(body):
+            if self._lost or st["done"].is_set():
+                raise PbsConnectionLost(self._lost or "the server stopped the upload")
+            evt = self._wake_evt  # taken before looking at the window, so no wake-up is missed
+            n = min(
+                self._conn.local_flow_control_window(sid),
+                self._conn.max_outbound_frame_size,
+                len(body) - sent,
+            )
+            if n <= 0:
+                await evt.wait()
+                continue
+            sent += n
+            self._conn.send_data(sid, bytes(view[sent - n : sent]), end_stream=sent == len(body))
             await self._flush()
-            if body is not None:
-                view = memoryview(body)
-                sent = 0
-                while sent < len(body):
-                    window = self._conn.local_flow_control_window(sid)
-                    n = min(window, self._conn.max_outbound_frame_size, len(body) - sent)
-                    if n <= 0:
-                        self._window.clear()
-                        await asyncio.wait_for(self._window.wait(), 120)
-                        if self._closed or st["done"].is_set():
-                            raise PbsError("connection lost during upload")
-                        continue
-                    sent += n
-                    self._conn.send_data(sid, bytes(view[sent - n : sent]), end_stream=sent == len(body))
-                    await self._flush()
-                if not body:
-                    self._conn.send_data(sid, b"", end_stream=True)
-                    await self._flush()
-            await asyncio.wait_for(st["done"].wait(), 300)
-            del self._streams[sid]
-            if st["status"] != 200:
-                text = bytes(st["body"]).decode(errors="replace")
-                if st["status"] == 404:
-                    raise PbsNotFound(text)
-                raise PbsError(f"{method} {path} -> HTTP {st['status']}: {text}")
-            return bytes(st["body"])
 
 
 def _snapshot_query(cfg: PbsConfig, backup_time: int) -> dict[str, str]:
@@ -301,98 +406,86 @@ class PbsClient:
         self._own = session is None
         self._http = session
 
-    async def _rest(self, method: str, path: str, params: dict | None = None):
+    # ---- REST -------------------------------------------------------------
+
+    def _ssl_arg(self) -> ssl.SSLContext | bool | aiohttp.Fingerprint:
+        cfg = self.cfg
+        if cfg.fingerprint:
+            return aiohttp.Fingerprint(bytes.fromhex(_plain_hex(cfg.fingerprint)))
+        return cfg.verify_tls
+
+    async def _rest(self, method: str, path: str, params: dict | None = None, form: dict | None = None):
         if self._http is None:
             self._http = aiohttp.ClientSession()
         cfg = self.cfg
-        ssl_arg: ssl.SSLContext | bool | aiohttp.Fingerprint
-        if cfg.fingerprint:
-            ssl_arg = aiohttp.Fingerprint(bytes.fromhex(cfg.fingerprint.replace(":", "")))
-        else:
-            ssl_arg = cfg.verify_tls
-        async with self._http.request(
-            method,
-            cfg.base + path,
-            params=params,
-            headers={"Authorization": cfg.auth_header, "Accept": "application/json"},
-            ssl=ssl_arg,
-            timeout=aiohttp.ClientTimeout(total=120),
-        ) as resp:
-            text = await resp.text()
-            if resp.status in (401, 403):
-                raise PbsAuthError(f"HTTP {resp.status}: {text[:200]}")
-            if resp.status == 404:
-                raise PbsNotFound(text[:200])
-            if resp.status >= 300:
-                raise PbsError(f"HTTP {resp.status}: {text[:300]}")
+        try:
+            async with self._http.request(
+                method,
+                cfg.base + path,
+                params=params,
+                data=form,
+                headers={"Authorization": cfg.auth_header, "Accept": "application/json"},
+                ssl=self._ssl_arg(),
+                timeout=aiohttp.ClientTimeout(total=120),
+            ) as resp:
+                text = await resp.text()
+                status = resp.status
+        except (aiohttp.ClientError, TimeoutError, OSError) as err:
+            raise PbsConnectionLost(f"cannot reach {cfg.host}:{cfg.port}: {err}") from err
+        if status in (401, 403):
+            raise PbsAuthError(f"HTTP {status}: {text[:200]}")
+        if status == 404:
+            raise PbsNotFound(text[:200])
+        if status >= 300:
+            raise PbsError(f"HTTP {status}: {text[:300]}")
+        try:
             return json.loads(text)["data"] if text else None
+        except (ValueError, KeyError) as err:
+            raise PbsError(f"unexpected answer from the server: {text[:120]}") from err
 
     async def close(self) -> None:
         if self._own and self._http:
             await self._http.close()
 
     def _ds(self, tail: str) -> str:
-        return f"/api2/json/admin/datastore/{quote(self.cfg.datastore)}/{tail}"
+        return f"/api2/json/admin/datastore/{quote(self.cfg.datastore, safe='')}/{tail}"
 
-    def _ns(self, d: dict) -> dict:
+    def _group(self, extra: dict | None = None) -> dict:
+        d = {"backup-type": "host", "backup-id": self.cfg.backup_id}
         if self.cfg.namespace:
             d["ns"] = self.cfg.namespace
+        if extra:
+            d.update(extra)
         return d
 
     async def test_connection(self) -> None:
+        """Raises PbsAuthError for a refused login or missing rights, PbsNotFound for a
+        missing datastore or namespace, PbsConnectionLost when the server cannot be reached."""
         await self._rest("GET", self._ds("status"))
+        if self.cfg.namespace:
+            # status does not look at the namespace; the group listing does
+            await self._rest("GET", self._ds("snapshots"), self._group())
 
     async def list_snapshots(self) -> list[dict]:
-        data = await self._rest(
-            "GET",
-            self._ds("snapshots"),
-            self._ns({"backup-type": "host", "backup-id": self.cfg.backup_id}),
-        )
+        data = await self._rest("GET", self._ds("snapshots"), self._group())
         return sorted(data, key=lambda s: s["backup-time"], reverse=True)
 
-    async def get_notes(self, backup_time: int) -> str:
-        return await self._rest(
-            "GET",
-            self._ds("notes"),
-            self._ns(
-                {"backup-type": "host", "backup-id": self.cfg.backup_id, "backup-time": backup_time}
-            ),
-        )
-
     async def delete_snapshot(self, backup_time: int) -> None:
-        await self._rest(
-            "DELETE",
-            self._ds("snapshots"),
-            self._ns(
-                {"backup-type": "host", "backup-id": self.cfg.backup_id, "backup-time": backup_time}
-            ),
-        )
+        await self._rest("DELETE", self._ds("snapshots"), self._group({"backup-time": backup_time}))
 
     async def set_notes(self, backup_time: int, notes: str) -> None:
-        if self._http is None:
-            self._http = aiohttp.ClientSession()
-        cfg = self.cfg
-        form = self._ns(
-            {
-                "backup-type": "host",
-                "backup-id": cfg.backup_id,
-                "backup-time": str(backup_time),
-                "notes": notes,
-            }
+        await self._rest(
+            "PUT", self._ds("notes"), form=self._group({"backup-time": str(backup_time), "notes": notes})
         )
-        ssl_arg = (
-            aiohttp.Fingerprint(bytes.fromhex(cfg.fingerprint.replace(":", "")))
-            if cfg.fingerprint
-            else cfg.verify_tls
-        )
-        async with self._http.put(
-            cfg.base + self._ds("notes"),
-            data=form,
-            headers={"Authorization": cfg.auth_header},
-            ssl=ssl_arg,
-        ) as resp:
-            if resp.status >= 300:
-                raise PbsError(f"notes: HTTP {resp.status} {await resp.text()}")
+
+    async def can_delete(self) -> bool:
+        """Whether the token may prune (Datastore.Modify or Datastore.Prune), asked of PBS."""
+        try:
+            perms = await self._rest("GET", "/api2/json/access/permissions", {"path": f"/datastore/{self.cfg.datastore}", "auth-id": self.cfg.auth_id})
+        except PbsError:
+            return True  # cannot tell, so do not nag
+        have = (perms or {}).get(f"/datastore/{self.cfg.datastore}", {}) if isinstance(perms, dict) else {}
+        return bool(have.get("Datastore.Prune") or have.get("Datastore.Modify"))
 
     # ---- upload -----------------------------------------------------------
 
@@ -404,24 +497,27 @@ class PbsClient:
         on_progress: Callable[[int], None] | None = None,
         backup_time: int | None = None,
     ) -> int:
-        """Store `stream` (exactly `size` bytes) as a new snapshot; returns its time."""
+        """Store `stream` (exactly `size` bytes) as a new snapshot; returns its time.
+
+        The snapshot only exists once the last step succeeds: a failed or cancelled
+        upload leaves nothing behind (PBS drops an unfinished session)."""
+        if size <= 0:
+            raise PbsError("an empty backup cannot be stored")
         bt = backup_time or int(time.time())
         sess = H2Session(self.cfg, "proxmox-backup-protocol-v1", "/api2/json/backup", _snapshot_query(self.cfg, bt))
         await sess.open()
         try:
-            res = await sess.request("POST", "/fixed_index", body=json.dumps({"archive-name": ARCHIVE_NAME, "size": size}).encode())
+            res = await sess.request(
+                "POST", "/fixed_index", body=json.dumps({"archive-name": ARCHIVE_NAME, "size": size}).encode()
+            )
             wid = json.loads(res)["data"]
-            digests: list[str] = []
-            offsets: list[int] = []
-            raw_digests = hashlib.sha256()
-            buf = bytearray()
-            offset = 0
-            sent = 0
+            count = math.ceil(size / CHUNK_SIZE)
+            digests: list[str | None] = [None] * count
+            done_bytes = 0
 
-            async def put_chunk(data: bytes) -> None:
-                nonlocal offset
-                digest = hashlib.sha256(data).hexdigest()
-                framed = _blob(data)
+            async def put_chunk(idx: int, data: bytes) -> None:
+                nonlocal done_bytes
+                digest, framed = await asyncio.to_thread(_prepare_chunk, data)
                 await sess.request(
                     "POST",
                     "/fixed_chunk",
@@ -429,55 +525,67 @@ class PbsClient:
                     framed,
                     "application/octet-stream",
                 )
-                digests.append(digest)
-                offsets.append(offset)
-                raw_digests.update(bytes.fromhex(digest))
-                offset += len(data)
-
-            async for part in stream:
-                buf.extend(part)
-                while len(buf) >= CHUNK_SIZE:
-                    await put_chunk(bytes(buf[:CHUNK_SIZE]))
-                    del buf[:CHUNK_SIZE]
-                    sent = offset
-                    if on_progress:
-                        on_progress(sent)
-            if buf:
-                await put_chunk(bytes(buf))
+                digests[idx] = digest
+                done_bytes += len(data)
                 if on_progress:
-                    on_progress(offset)
-            if offset != size:
-                raise PbsError(f"stream had {offset} bytes, expected {size}")
-            for i in range(0, len(digests), 128):
+                    on_progress(done_bytes)
+
+            sem = asyncio.Semaphore(UPLOAD_PARALLEL)
+
+            async def worker(idx: int, data: bytes) -> None:
+                try:
+                    await put_chunk(idx, data)
+                finally:
+                    sem.release()
+
+            buf = bytearray()
+            idx = 0
+            total = 0
+            try:
+                async with asyncio.TaskGroup() as tg:
+                    async for part in stream:
+                        total += len(part)
+                        if total > size:
+                            raise PbsError(f"the backup stream is longer than its size ({size} bytes)")
+                        buf.extend(part)
+                        while len(buf) >= CHUNK_SIZE:
+                            await sem.acquire()
+                            tg.create_task(worker(idx, bytes(buf[:CHUNK_SIZE])))
+                            idx += 1
+                            del buf[:CHUNK_SIZE]
+                    if buf:
+                        await sem.acquire()
+                        tg.create_task(worker(idx, bytes(buf)))
+                        idx += 1
+            except* PbsError as group:
+                raise group.exceptions[0] from None
+            if total != size:
+                raise PbsError(f"the backup stream had {total} bytes, expected {size}")
+            if idx != count or any(d is None for d in digests):
+                raise PbsError("not every chunk was stored")
+            ordered = [d for d in digests if d is not None]
+            offsets = [i * CHUNK_SIZE for i in range(count)]
+            for i in range(0, count, 128):
                 await sess.request(
                     "PUT",
                     "/fixed_index",
                     body=json.dumps(
-                        {"wid": wid, "digest-list": digests[i : i + 128], "offset-list": offsets[i : i + 128]}
+                        {"wid": wid, "digest-list": ordered[i : i + 128], "offset-list": offsets[i : i + 128]}
                     ).encode(),
                 )
-            csum = raw_digests.hexdigest()
+            csum = hashlib.sha256(b"".join(bytes.fromhex(d) for d in ordered)).hexdigest()
             await sess.request(
                 "POST",
                 "/fixed_close",
-                body=json.dumps({"wid": wid, "chunk-count": len(digests), "size": size, "csum": csum}).encode(),
+                body=json.dumps({"wid": wid, "chunk-count": count, "size": size, "csum": csum}).encode(),
             )
             files = [{"filename": ARCHIVE_NAME, "crypt-mode": "none", "csum": csum, "size": size}]
             meta_raw = _blob(json.dumps(meta).encode())
             await sess.request(
-                "POST",
-                "/blob",
-                {"encoded-size": str(len(meta_raw)), "file-name": META_BLOB},
-                meta_raw,
-                "application/octet-stream",
+                "POST", "/blob", {"encoded-size": str(len(meta_raw)), "file-name": META_BLOB}, meta_raw, "application/octet-stream"
             )
             files.append(
-                {
-                    "filename": META_BLOB,
-                    "crypt-mode": "none",
-                    "csum": hashlib.sha256(meta_raw).hexdigest(),
-                    "size": len(meta_raw),
-                }
+                {"filename": META_BLOB, "crypt-mode": "none", "csum": hashlib.sha256(meta_raw).hexdigest(), "size": len(meta_raw)}
             )
             manifest = {
                 "backup-id": self.cfg.backup_id,
@@ -489,11 +597,7 @@ class PbsClient:
             }
             man_raw = _blob(json.dumps(manifest).encode())
             await sess.request(
-                "POST",
-                "/blob",
-                {"encoded-size": str(len(man_raw)), "file-name": MANIFEST_BLOB},
-                man_raw,
-                "application/octet-stream",
+                "POST", "/blob", {"encoded-size": str(len(man_raw)), "file-name": MANIFEST_BLOB}, man_raw, "application/octet-stream"
             )
             await sess.request("POST", "/finish")
             return bt
@@ -508,26 +612,41 @@ class PbsClient:
         try:
             raw = await sess.request("GET", "/download", {"file-name": META_BLOB})
             return json.loads(_unblob(raw))
+        except ValueError as err:
+            raise PbsError("the snapshot's Home Assistant metadata is unreadable") from err
         finally:
             await sess.close()
 
     async def download(self, backup_time: int) -> AsyncIterator[bytes]:
-        """Yield the stored stream, one chunk at a time."""
+        """Yield the stored stream in order, fetching a few chunks ahead."""
         sess = H2Session(self.cfg, "proxmox-backup-reader-protocol-v1", "/api2/json/reader", _snapshot_query(self.cfg, backup_time))
         await sess.open()
+        pending: list[asyncio.Task] = []
         try:
             index = await sess.request("GET", "/download", {"file-name": ARCHIVE_NAME})
-            # fixed index: 4096 byte header, then 32 byte digests; size at 0x40 (u64 LE)
-            if index[:8] != bytes([47, 127, 65, 237, 145, 253, 15, 205]):
-                raise PbsError("not a fixed index")
+            if index[:8] != FIDX_MAGIC or len(index) < 4096:
+                raise PbsError("the archive is not a fixed index")
             total = struct.unpack("<Q", index[0x40:0x48])[0]
             count = (len(index) - 4096) // 32
-            done = 0
-            for i in range(count):
-                digest = index[4096 + i * 32 : 4096 + (i + 1) * 32].hex()
-                raw = await sess.request("GET", "/chunk", {"digest": digest})
-                data = _unblob(raw)
-                done += len(data)
-                yield data[: total - (done - len(data))] if done > total else data
+            digests = [index[4096 + i * 32 : 4096 + (i + 1) * 32].hex() for i in range(count)]
+
+            async def fetch(digest: str) -> bytes:
+                return _unblob(await sess.request("GET", "/chunk", {"digest": digest}))
+
+            nxt = 0
+            sent = 0
+            for _ in range(count):
+                while nxt < count and len(pending) < DOWNLOAD_PARALLEL:
+                    pending.append(asyncio.create_task(fetch(digests[nxt])))
+                    nxt += 1
+                data = await pending.pop(0)
+                if sent + len(data) > total:
+                    data = data[: total - sent]
+                sent += len(data)
+                yield data
+            if sent != total:
+                raise PbsError(f"the archive held {sent} bytes, expected {total}")
         finally:
+            for t in pending:
+                t.cancel()
             await sess.close()
