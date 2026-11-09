@@ -64,7 +64,7 @@ async def main() -> None:
                 if cmd == "backups":
                     msg = {"id": 1, "type": "backup/info"}
                 elif cmd == "backup-now":
-                    msg = {"id": 1, "type": "backup/generate", "agent_ids": arg["agent_ids"], "name": arg.get("name", "PBS test"), "include_homeassistant": True, "include_database": True}
+                    msg = {"id": 1, "type": "backup/generate", "agent_ids": arg["agent_ids"], "name": arg.get("name", "PBS test"), "include_homeassistant": True, "include_database": True, "include_folders": arg.get("folders", [])}
                 await ws.send_json(msg)
                 while True:
                     res = await ws.receive_json()

@@ -22,7 +22,14 @@ from .const import (
     DEFAULT_PORT,
     DOMAIN,
 )
-from .pbs_client import PbsAuthError, PbsClient, PbsConfig, PbsError, PbsNotFound, fetch_fingerprint
+from .pbs_client import (
+    PbsAuthError,
+    PbsClient,
+    PbsConfig,
+    PbsError,
+    PbsNotFound,
+    fetch_fingerprint,
+)
 
 
 def _slug(text: str) -> str:

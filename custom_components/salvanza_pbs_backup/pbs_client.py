@@ -155,7 +155,7 @@ def _unblob(raw: bytes) -> bytes:
         return payload
     if magic == BLOB_COMPRESSED:
         try:
-            import zstandard  # noqa: PLC0415
+            import zstandard
         except ImportError as err:
             raise PbsError("the zstandard package is needed to read a compressed chunk") from err
         return zstandard.ZstdDecompressor().decompressobj().decompress(payload)
@@ -295,23 +295,20 @@ class H2Session:
 
     async def _watchdog(self) -> None:
         """Ping while idle; call the link dead when PBS has been silent too long."""
-        try:
-            while True:
-                await asyncio.sleep(PING_EVERY)
-                if self._lost:
-                    return
-                try:
-                    self._conn.ping(b"salvanza")
-                    await self._flush()
-                except (ConnectionError, OSError, h2.exceptions.ProtocolError) as err:
-                    self._lose(f"connection error: {err}")
-                    return
-                if self._streams and time.monotonic() - self._last_rx > IDLE_LIMIT:
-                    self._lose(f"nothing from the server for {IDLE_LIMIT} seconds")
-                    self._writer.close()
-                    return
-        except asyncio.CancelledError:
-            raise
+        while True:
+            await asyncio.sleep(PING_EVERY)
+            if self._lost:
+                return
+            try:
+                self._conn.ping(b"salvanza")
+                await self._flush()
+            except (ConnectionError, OSError, h2.exceptions.ProtocolError) as err:
+                self._lose(f"connection error: {err}")
+                return
+            if self._streams and time.monotonic() - self._last_rx > IDLE_LIMIT:
+                self._lose(f"nothing from the server for {IDLE_LIMIT} seconds")
+                self._writer.close()
+                return
 
     def _on_event(self, ev: h2.events.Event) -> None:
         if isinstance(ev, h2.events.ResponseReceived):
