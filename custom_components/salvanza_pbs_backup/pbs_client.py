@@ -27,7 +27,9 @@ import h2.config
 import h2.connection
 import h2.events
 import h2.exceptions
+import h2.settings
 
+RECV_WINDOW = 16 * 1024 * 1024
 CHUNK_SIZE = 4 * 1024 * 1024
 UPLOAD_PARALLEL = 4  # chunks in flight at once (4 x 4 MiB held in memory, twice)
 DOWNLOAD_PARALLEL = 4
@@ -228,6 +230,9 @@ class H2Session:
                     raise PbsNotFound(text)
                 raise PbsError(f"the server refused the backup protocol: {text}")
             self._conn.initiate_connection()
+            # A bigger receive window (the default is 64 KiB) keeps downloads from waiting on window updates.
+            self._conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: RECV_WINDOW})
+            self._conn.increment_flow_control_window(RECV_WINDOW - 65535)
             await self._flush()
         except (asyncio.IncompleteReadError, ConnectionError, TimeoutError, OSError) as err:
             self._writer.close()
