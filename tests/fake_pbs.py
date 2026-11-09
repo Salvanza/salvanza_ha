@@ -239,8 +239,9 @@ class FakePbs:
                             return
                         if action == "silent":
                             # a hung server: stops reading (so even pings go unanswered) until the client gives up
-                            while not reader.at_eof() and not writer.is_closing():
-                                await asyncio.sleep(0.1)
+                            # (the bytes are drained but never given to HTTP/2)
+                            while await reader.read(65536):
+                                pass
                             return
                         if not state["stalled"]:
                             # a task, so this loop keeps reading the client's window updates

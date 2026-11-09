@@ -114,11 +114,27 @@ async def fetch_fingerprint(host: str, port: int) -> str:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    _, writer = await asyncio.open_connection(host, port, ssl=ctx, server_hostname=host)
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=ctx, server_hostname=host), 30
+        )
+    except TimeoutError as err:
+        raise OSError(f"timed out connecting to {host}:{port}") from err
     try:
         der = writer.get_extra_info("ssl_object").getpeercert(binary_form=True)
+        # speak a little HTTP so the server finishes its side of the handshake before we hang up
+        writer.write(f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+        await writer.drain()
+        try:
+            await asyncio.wait_for(reader.read(256), 5)
+        except (TimeoutError, OSError):
+            pass
     finally:
         writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
     h = hashlib.sha256(der).hexdigest()
     return ":".join(h[i : i + 2] for i in range(0, len(h), 2))
 
