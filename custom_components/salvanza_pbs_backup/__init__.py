@@ -1,0 +1,62 @@
+"""Salvanza PBS Backup: a Proxmox Backup Server location for Home Assistant backups."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+from .const import (
+    CONF_AUTH_ID,
+    CONF_BACKUP_ID,
+    CONF_DATASTORE,
+    CONF_FINGERPRINT,
+    CONF_HOST,
+    CONF_NAMESPACE,
+    CONF_PORT,
+    CONF_SECRET,
+    DATA_BACKUP_AGENT_LISTENERS,
+    DOMAIN,
+)
+from .pbs_client import PbsAuthError, PbsClient, PbsConfig, PbsError
+
+type PbsConfigEntry = ConfigEntry[PbsClient]
+
+
+def config_from_entry(data: dict) -> PbsConfig:
+    return PbsConfig(
+        host=data[CONF_HOST],
+        port=data[CONF_PORT],
+        datastore=data[CONF_DATASTORE],
+        auth_id=data[CONF_AUTH_ID],
+        secret=data[CONF_SECRET],
+        fingerprint=data.get(CONF_FINGERPRINT) or None,
+        namespace=data.get(CONF_NAMESPACE, ""),
+        backup_id=data[CONF_BACKUP_ID],
+    )
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: PbsConfigEntry) -> bool:
+    client = PbsClient(config_from_entry(entry.data), async_get_clientsession(hass))
+    try:
+        await client.test_connection()
+    except PbsAuthError as err:
+        raise ConfigEntryAuthFailed(str(err)) from err
+    except (PbsError, OSError) as err:
+        raise ConfigEntryNotReady(f"Cannot reach the Proxmox Backup Server: {err}") from err
+
+    entry.runtime_data = client
+
+    def _notify_backup_listeners() -> None:
+        for listener in hass.data.get(DATA_BACKUP_AGENT_LISTENERS, []):
+            listener()
+
+    entry.async_on_unload(entry.async_on_state_change(_notify_backup_listeners))
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: PbsConfigEntry) -> bool:
+    return True

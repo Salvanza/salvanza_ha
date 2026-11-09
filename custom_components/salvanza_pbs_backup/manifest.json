@@ -1,0 +1,13 @@
+{
+  "domain": "salvanza_pbs_backup",
+  "name": "Salvanza PBS Backup",
+  "codeowners": ["@mjb-is"],
+  "config_flow": true,
+  "dependencies": ["backup"],
+  "documentation": "https://github.com/Salvanza/salvanza_ha",
+  "integration_type": "service",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/Salvanza/salvanza_ha/issues",
+  "requirements": ["h2>=4.1.0"],
+  "version": "0.1.0"
+}

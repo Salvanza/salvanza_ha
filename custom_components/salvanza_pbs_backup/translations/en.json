@@ -1,0 +1,30 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Proxmox Backup Server",
+        "description": "Home Assistant backups, scheduled ones and the ones made before updates, can be stored on a Proxmox Backup Server. Use an API token. It needs the DatastoreBackup role on the datastore, and Datastore.Prune as well (DatastorePowerUser) if Home Assistant should delete old backups itself.",
+        "data": {
+          "host": "Host name or address",
+          "port": "Port",
+          "datastore": "Datastore",
+          "namespace": "Namespace (optional)",
+          "auth_id": "API token ID (user@realm!tokenname)",
+          "secret": "API token secret",
+          "backup_id": "Backup ID (the group name in PBS)"
+        }
+      },
+      "fingerprint": {
+        "title": "Trust this server?",
+        "description": "The server's certificate is not signed by a certificate authority this system trusts. Check that this fingerprint matches the one shown in the Proxmox Backup Server (Dashboard, Show Fingerprint), then continue.\n\n`{fingerprint}`"
+      }
+    },
+    "error": {
+      "cannot_connect": "Cannot reach the server, or the datastore or namespace does not exist.",
+      "invalid_auth": "The server refused this token, or it has no permission on the datastore."
+    },
+    "abort": {
+      "already_configured": "This datastore and backup ID are already set up."
+    }
+  }
+}
