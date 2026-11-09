@@ -7,6 +7,7 @@ from collections.abc import Callable
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import (
@@ -50,6 +51,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: PbsConfigEntry) -> bool:
 
     entry.runtime_data = client
 
+    # Home Assistant deletes old backups itself (the "number of backups to keep" setting); a
+    # token without Datastore.Prune cannot, so say so instead of failing quietly later.
+    issue_id = f"no_prune_{entry.entry_id}"
+    if await client.can_delete():
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+    else:
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="no_prune_right",
+            translation_placeholders={"title": entry.title, "auth_id": client.cfg.auth_id},
+        )
+
     def _notify_backup_listeners() -> None:
         for listener in hass.data.get(DATA_BACKUP_AGENT_LISTENERS, []):
             listener()
@@ -59,4 +76,5 @@ async def async_setup_entry(hass: HomeAssistant, entry: PbsConfigEntry) -> bool:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: PbsConfigEntry) -> bool:
+    ir.async_delete_issue(hass, DOMAIN, f"no_prune_{entry.entry_id}")
     return True

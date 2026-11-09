@@ -147,6 +147,61 @@ async def test_setup_unreachable_retries(hass: HomeAssistant, pbs):
     assert entry.state is ConfigEntryState.SETUP_RETRY
 
 
+async def test_repair_issue_when_the_token_cannot_delete(hass: HomeAssistant, pbs):
+    from homeassistant.helpers import issue_registry as ir
+
+    pbs.allow_delete = False
+    entry = await setup_entry(hass, pbs)
+    assert ir.async_get(hass).async_get_issue(DOMAIN, f"no_prune_{entry.entry_id}") is not None
+    await hass.config_entries.async_unload(entry.entry_id)
+    assert ir.async_get(hass).async_get_issue(DOMAIN, f"no_prune_{entry.entry_id}") is None
+    pbs.allow_delete = True
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert ir.async_get(hass).async_get_issue(DOMAIN, f"no_prune_{entry.entry_id}") is None
+
+
+async def test_reauth_with_a_new_token(hass: HomeAssistant, pbs):
+    entry = await setup_entry(hass, pbs, secret="wrong")
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    flows = [f for f in hass.config_entries.flow.async_progress() if f["context"].get("source") == "reauth"]
+    assert flows, "setup with a refused token must start a re-authentication flow"
+    result = await hass.config_entries.flow.async_configure(
+        flows[0]["flow_id"], {"auth_id": pbs.token, "secret": "wrong-again"}
+    )
+    assert result["type"] is FlowResultType.FORM and result["errors"] == {"base": "invalid_auth"}
+    result = await hass.config_entries.flow.async_configure(
+        flows[0]["flow_id"], {"auth_id": pbs.token, "secret": pbs.secret}
+    )
+    assert result["type"] is FlowResultType.ABORT and result["reason"] == "reauth_successful"
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_reconfigure_the_address(hass: HomeAssistant, pbs):
+    entry = await setup_entry(hass, pbs)
+    result = await entry.start_reconfigure_flow(hass)
+    assert result["type"] is FlowResultType.FORM and result["step_id"] == "reconfigure"
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": "localhost", "port": pbs.port, "auth_id": pbs.token, "secret": pbs.secret}
+    )
+    # "localhost" is the same self-signed server: the pinned certificate path is taken
+    assert result["type"] is FlowResultType.FORM and result["step_id"] == "fingerprint"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.ABORT and result["reason"] == "reconfigure_successful"
+    assert entry.data["host"] == "localhost"
+
+
+async def test_diagnostics_hide_secrets(hass: HomeAssistant, pbs):
+    from custom_components.salvanza_pbs_backup.diagnostics import async_get_config_entry_diagnostics
+
+    entry = await setup_entry(hass, pbs)
+    out = await async_get_config_entry_diagnostics(hass, entry)
+    text = str(out)
+    assert pbs.secret not in text and pbs.token not in text
+    assert out["snapshots"] == 0 and out["can_delete"] is True
+
+
 # ---- the backup agent -----------------------------------------------------------
 
 

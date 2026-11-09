@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Proxmox Backup Server",
-        "description": "Home Assistant backups, scheduled ones and the ones made before updates, can be stored on a Proxmox Backup Server. Use an API token. It needs the DatastoreBackup role on the datastore, and Datastore.Prune as well (DatastorePowerUser) if Home Assistant should delete old backups itself.",
+        "description": "Home Assistant backups, the scheduled ones and the ones made before updates, can be stored on a Proxmox Backup Server. Use an API token with the DatastoreBackup role on the datastore. Give it Datastore.Prune as well (the DatastorePowerUser role) if Home Assistant should delete old backups itself.",
         "data": {
           "host": "Host name or address",
           "port": "Port",
@@ -11,20 +11,47 @@
           "namespace": "Namespace (optional)",
           "auth_id": "API token ID (user@realm!tokenname)",
           "secret": "API token secret",
-          "backup_id": "Backup ID (the group name in PBS)"
+          "backup_id": "Backup ID (the group name in Proxmox Backup Server)"
         }
       },
       "fingerprint": {
         "title": "Trust this server?",
         "description": "The server's certificate is not signed by a certificate authority this system trusts. Check that this fingerprint matches the one shown in the Proxmox Backup Server (Dashboard, Show Fingerprint), then continue.\n\n`{fingerprint}`"
+      },
+      "reauth_confirm": {
+        "title": "Sign in again",
+        "description": "The Proxmox Backup Server at {host} no longer accepts the API token for the datastore {datastore}. Enter a valid token.",
+        "data": {
+          "auth_id": "API token ID (user@realm!tokenname)",
+          "secret": "API token secret"
+        }
+      },
+      "reconfigure": {
+        "title": "Change the connection",
+        "description": "Change the server address or the API token. The datastore, namespace and backup ID stay as they are, so the backups already stored remain visible.",
+        "data": {
+          "host": "Host name or address",
+          "port": "Port",
+          "auth_id": "API token ID (user@realm!tokenname)",
+          "secret": "API token secret"
+        }
       }
     },
     "error": {
-      "cannot_connect": "Cannot reach the server, or the datastore or namespace does not exist.",
-      "invalid_auth": "The server refused this token, or it has no permission on the datastore."
+      "cannot_connect": "Cannot reach the server.",
+      "invalid_auth": "The server refused this token, or it has no permission on the datastore.",
+      "not_found": "The datastore or the namespace does not exist."
     },
     "abort": {
-      "already_configured": "This datastore and backup ID are already set up."
+      "already_configured": "This datastore, namespace and backup ID are already set up.",
+      "reauth_successful": "The new token is in use.",
+      "reconfigure_successful": "The connection was updated."
+    }
+  },
+  "issues": {
+    "no_prune_right": {
+      "title": "{title}: Home Assistant cannot delete old backups",
+      "description": "The API token {auth_id} can store backups but has no right to delete them (Datastore.Prune). Home Assistant's \"number of backups to keep\" setting cannot remove old backups from this server, and deleting a backup in Home Assistant will fail.\n\nEither give the token the DatastorePowerUser role on the datastore, or leave the retention to a prune job on the Proxmox Backup Server and set a high number of backups to keep here."
     }
   }
 }
