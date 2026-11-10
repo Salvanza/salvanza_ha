@@ -55,9 +55,9 @@ async def test_round_trip_several_chunks(pbs, http):
 
 async def test_exact_chunk_multiple_and_tiny(pbs, http):
     c = PbsClient(cfg(pbs), http)
-    for size in (1, CHUNK_SIZE, CHUNK_SIZE * 3):
+    for i, size in enumerate((1, CHUNK_SIZE, CHUNK_SIZE * 3)):
         data = os.urandom(size)
-        bt = await c.upload(source(data, 1_000_000), size, {"n": size}, backup_time=1000 + size % 997)
+        bt = await c.upload(source(data, 1_000_000), size, {"n": size}, backup_time=1000 + i)
         assert await collect(c.download(bt)) == data
     await c.close()
 

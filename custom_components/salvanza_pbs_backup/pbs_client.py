@@ -34,6 +34,9 @@ CHUNK_SIZE = 4 * 1024 * 1024
 UPLOAD_PARALLEL = 4  # chunks in flight at once (4 x 4 MiB held in memory, twice)
 DOWNLOAD_PARALLEL = 4
 REQUEST_TIMEOUT = 900  # seconds one request may take (a 4 MiB chunk on a very slow link)
+LOCK_RETRY_DELAY = 5  # seconds between tries while another session holds the backup group
+LOCK_RETRIES = 12
+MAX_CLOCK_BEHIND = 600  # seconds the clock may be behind the newest snapshot before we refuse to guess
 IDLE_LIMIT = 120  # seconds of silence from PBS, with requests waiting, before the link is dead
 PING_EVERY = 30
 BLOB_UNCOMPRESSED = bytes([66, 171, 56, 7, 190, 131, 112, 161])
@@ -79,6 +82,13 @@ class PbsConfig:
     @property
     def auth_header(self) -> str:
         return f"PBSAPIToken={self.auth_id}:{self.secret}"
+
+
+def _owner_message(text: str) -> str:
+    return (
+        "this backup group on the server belongs to a different API token than the one configured "
+        f"({text.strip()[:160]}). Use the token that first backed up here, or choose another Backup ID"
+    )
 
 
 def _plain_hex(fp: str) -> str:
@@ -154,6 +164,13 @@ def _unblob(raw: bytes) -> bytes:
             raise PbsError("chunk checksum mismatch")
         return payload
     if magic == BLOB_COMPRESSED:
+        # A chunk another client stored (compressed) can be shared with this backup through deduplication.
+        try:
+            from compression import zstd  # Python 3.14 and later
+
+            return zstd.decompress(payload)
+        except ImportError:
+            pass
         try:
             import zstandard
         except ImportError as err:
@@ -228,6 +245,8 @@ class H2Session:
                     raise PbsAuthError(text)
                 if code == 404:
                     raise PbsNotFound(text)
+                if code == 400 and "owner check failed" in text:
+                    raise PbsAuthError(_owner_message(text))
                 raise PbsError(f"the server refused the backup protocol: {text}")
             self._conn.initiate_connection()
             # A bigger receive window (the default is 64 KiB) keeps downloads from waiting on window updates.
@@ -464,6 +483,8 @@ class PbsClient:
             raise PbsAuthError(f"HTTP {status}: {text[:200]}")
         if status == 404:
             raise PbsNotFound(text[:200])
+        if status == 400 and "owner check failed" in text:
+            raise PbsAuthError(_owner_message(text))
         if status >= 300:
             raise PbsError(f"HTTP {status}: {text[:300]}")
         try:
@@ -491,7 +512,14 @@ class PbsClient:
         missing datastore or namespace, PbsConnectionLost when the server cannot be reached."""
         await self._rest("GET", self._ds("status"))
         if self.cfg.namespace:
-            # status does not look at the namespace; the group listing does
+            # Neither status nor a snapshot listing complains about a namespace that does not exist (the
+            # listing is simply empty, and only the first upload would fail), so look it up.
+            try:
+                found = await self._rest("GET", self._ds("namespace"))
+            except PbsAuthError:
+                found = None  # may not list namespaces: the listing below still proves the path is readable
+            if found is not None and self.cfg.namespace not in {n.get("ns", "") for n in found}:
+                raise PbsNotFound(f"namespace '{self.cfg.namespace}' does not exist on the datastore")
             await self._rest("GET", self._ds("snapshots"), self._group())
 
     async def list_snapshots(self) -> list[dict]:
@@ -499,7 +527,13 @@ class PbsClient:
         return sorted(data, key=lambda s: s["backup-time"], reverse=True)
 
     async def delete_snapshot(self, backup_time: int) -> None:
-        await self._rest("DELETE", self._ds("snapshots"), self._group({"backup-time": backup_time}))
+        try:
+            await self._rest("DELETE", self._ds("snapshots"), self._group({"backup-time": backup_time}))
+        except PbsError as err:
+            # the real server says HTTP 400 "... No such file or directory" for a snapshot that is already gone
+            if "No such file or directory" in str(err) and not isinstance(err, (PbsAuthError, PbsConnectionLost)):
+                raise PbsNotFound(str(err)) from err
+            raise
 
     async def set_notes(self, backup_time: int, notes: str) -> None:
         await self._rest(
@@ -517,6 +551,16 @@ class PbsClient:
 
     # ---- upload -----------------------------------------------------------
 
+    async def _next_free_time(self, wanted: int) -> int:
+        last = max((s["backup-time"] for s in await self.list_snapshots()), default=0)
+        if last - wanted > MAX_CLOCK_BEHIND:
+            raise PbsError(
+                f"this system's clock is {last - wanted} seconds behind the newest backup on the server "
+                "(the Proxmox Backup Server only accepts a backup newer than the last one): check the time "
+                "on this Home Assistant"
+            )
+        return max(wanted, last) + 1
+
     async def upload(
         self,
         stream: AsyncIterator[bytes],
@@ -532,19 +576,33 @@ class PbsClient:
         if size <= 0:
             raise PbsError("an empty backup cannot be stored")
         bt = backup_time or int(time.time())
-        for _ in range(10):
+        bumps = waits = 0
+        while True:
             sess = H2Session(self.cfg, "proxmox-backup-protocol-v1", "/api2/json/backup", _snapshot_query(self.cfg, bt))
             try:
                 await sess.open()
                 break
             except PbsError as err:
-                # Two backups started in the same second get the same snapshot time: take the next free second.
-                if backup_time is None and "already exists" in str(err):
-                    bt += 1
+                text = str(err)
+                # PBS wants every snapshot of a group to be newer than the last one. Two backups started in the
+                # same second, or a clock a little behind the last backup, are put right by taking the next
+                # free second; a clock far behind is reported, never papered over.
+                if backup_time is None and bumps < 10 and ("already exists" in text or "older than last backup" in text):
+                    bumps += 1
+                    bt = await self._next_free_time(bt)
                     continue
+                # Only one session may write to a group at a time. The previous one may still be closing (for
+                # instance after the link dropped), so wait a little before giving up.
+                if "backup group lock" in text:
+                    if waits < LOCK_RETRIES:
+                        waits += 1
+                        await asyncio.sleep(LOCK_RETRY_DELAY)
+                        continue
+                    raise PbsError(
+                        "another backup session is still open for this backup group on the server "
+                        "(it may be a dropped connection the server has not noticed yet): try again later"
+                    ) from err
                 raise
-        else:
-            raise PbsError("no free snapshot time found")
         try:
             res = await sess.request(
                 "POST", "/fixed_index", body=json.dumps({"archive-name": ARCHIVE_NAME, "size": size}).encode()

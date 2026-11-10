@@ -155,6 +155,7 @@ async def test_upload_stalls(pbs, proxy, http, monkeypatch, after):
     assert time.monotonic() - t0 < 15, "a hung link must be given up on, not waited for"
     assert pbs.snapshots == []
     proxy.heal()
+    proxy.kill_all()  # the dead middlebox is gone: the server now sees the session end
     await settle(pbs)
     await good_roundtrip(c, pbs)
     await c.close()
@@ -327,20 +328,34 @@ async def test_snapshot_time_already_taken_is_refused_not_overwritten(pbs, proxy
 
 
 async def test_parallel_uploads_and_downloads_do_not_mix(pbs, proxy, http):
-    c = PbsClient(cfg(pbs, proxy), http)
+    # one writing session per backup group at a time (as on the real server): six groups at once
+    clients = [PbsClient(cfg(pbs, proxy, backup_id=f"home{i}"), http) for i in range(6)]
     blobs = [os.urandom(CHUNK_SIZE * (1 + i % 3) + i * 11) for i in range(6)]
     times = await asyncio.gather(
-        *(c.upload(parts(b, 600_000), len(b), {"i": i}, backup_time=9000 + i) for i, b in enumerate(blobs))
+        *(c.upload(parts(b, 600_000), len(b), {"i": i}) for i, (c, b) in enumerate(zip(clients, blobs, strict=True)))
     )
-    got = await asyncio.gather(*(collect(c.download(t)) for t in times))
+    got = await asyncio.gather(*(collect(c.download(t)) for c, t in zip(clients, times, strict=True)))
     for want, have in zip(blobs, got, strict=True):
         assert sha(want) == sha(have)
     assert len(pbs.snapshots) == 6
+    for c in clients:
+        await c.close()
+
+
+async def test_uploads_to_one_group_at_once_take_turns(pbs, proxy, http, monkeypatch):
+    """The server lets one session write to a group at a time: the others wait for it, none is lost."""
+    monkeypatch.setattr(pbs_client, "LOCK_RETRIES", 600)
+    c = PbsClient(cfg(pbs, proxy), http)
+    blobs = [os.urandom(CHUNK_SIZE + i) for i in range(3)]
+    times = await asyncio.gather(*(c.upload(parts(b), len(b), {"i": i}) for i, b in enumerate(blobs)))
+    assert len(set(times)) == 3
+    for t, b in zip(times, blobs, strict=True):
+        assert sha(await collect(c.download(t))) == sha(b)
     await c.close()
 
 
 async def test_one_failing_upload_does_not_hurt_the_others(pbs, proxy, http):
-    c = PbsClient(cfg(pbs, proxy), http)
+    cs = [PbsClient(cfg(pbs, proxy, backup_id=f"home{i}"), http) for i in range(3)]
     blobs = [os.urandom(CHUNK_SIZE * 2) for _ in range(3)]
 
     async def bad_source():
@@ -348,17 +363,18 @@ async def test_one_failing_upload_does_not_hurt_the_others(pbs, proxy, http):
         raise RuntimeError("HA's own backup stream broke")
 
     results = await asyncio.gather(
-        c.upload(parts(blobs[0]), len(blobs[0]), {}, backup_time=9100),
-        c.upload(bad_source(), len(blobs[1]), {}, backup_time=9101),
-        c.upload(parts(blobs[2]), len(blobs[2]), {}, backup_time=9102),
+        cs[0].upload(parts(blobs[0]), len(blobs[0]), {}),
+        cs[1].upload(bad_source(), len(blobs[1]), {}),
+        cs[2].upload(parts(blobs[2]), len(blobs[2]), {}),
         return_exceptions=True,
     )
     assert isinstance(results[1], BaseException)
-    assert results[0] == 9100 and results[2] == 9102
-    assert sorted(s.time for s in pbs.snapshots) == [9100, 9102]
+    assert isinstance(results[0], int) and isinstance(results[2], int)
+    assert sorted(s.backup_id for s in pbs.snapshots) == ["home0", "home2"]
     await settle(pbs)
     assert pbs.sessions_open == 0
-    await c.close()
+    for c in cs:
+        await c.close()
 
 
 async def test_source_stream_failure_leaves_nothing(pbs, proxy, http):

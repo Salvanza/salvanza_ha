@@ -78,6 +78,10 @@ class FakePbs:
         self.silent_after_chunks: int | None = None  # stop answering after n chunk uploads
         self.chunk_uploads = 0
         self.in_progress: set[tuple[str, int]] = set()
+        self.zstd_chunks: dict[str, bytes] = {}  # digest -> plain data, served zstd-compressed (as another client stored it)
+        self.owner_check_fails = False  # answer as the real server does to a token that does not own the group
+        self.group_lock = True  # one writing session per backup group at a time, as on the real server
+        self.strict_time = True  # the real PBS refuses a snapshot that is not newer than the group's last one
         self.corrupt_chunk_downloads = False  # serve chunks whose content is wrong but whose framing and CRC are valid
         self.meta_reads = 0  # reader sessions that fetched the Home Assistant metadata blob
         self.sessions_open = 0
@@ -148,8 +152,12 @@ class FakePbs:
             if self.allow_delete:
                 privs["Datastore.Prune"] = 1
             await self._http(writer, 200, {f"/datastore/{self.datastore}": privs})
+        elif path == f"{base}namespace":
+            await self._http(writer, 200, [{"ns": n} for n in sorted(self.namespaces)])
         elif path == f"{base}snapshots":
-            if not self._ns_ok(q):
+            if not self._ns_ok(q) and method == "GET":
+                await self._http(writer, 200, [])  # the real server lists a missing namespace as empty
+            elif not self._ns_ok(q):
                 await self._http(writer, 404, {"message": "namespace not found"}, raw=True)
             elif method == "GET":
                 out = [
@@ -159,13 +167,23 @@ class FakePbs:
                 ]
                 await self._http(writer, 200, out)
             elif method == "DELETE":
+                if self.owner_check_fails:
+                    await self._http(writer, 400, {"message": f"backup owner check failed ({self.token} != other@pbs!tok)"}, raw=True)
+                    return
                 if not self.allow_delete:
                     await self._http(writer, 403, {"message": "permission check failed - missing Datastore.Modify|Datastore.Prune"}, raw=True)
                     return
                 t = int(q["backup-time"])
                 before = len(self.snapshots)
                 self.snapshots = [s for s in self.snapshots if not (s.time == t and s.backup_id == q["backup-id"])]
-                await self._http(writer, 200 if len(self.snapshots) < before else 404, None if len(self.snapshots) < before else {"message": "not found"}, raw=len(self.snapshots) == before)
+                if len(self.snapshots) < before:
+                    await self._http(writer, 200, None)
+                else:  # as the real server: a 400, not a 404
+                    await self._http(
+                        writer, 400,
+                        {"message": f'failed to delete snapshot - removing backup snapshot "/x/{t}" failed - No such file or directory (os error 2)'},
+                        raw=True,
+                    )
         elif path == f"{base}notes" and method == "PUT":
             form = {k: v[0] for k, v in parse_qs(body.decode()).items()}
             for s in self.snapshots:
@@ -184,8 +202,27 @@ class FakePbs:
         writing = proto.startswith("proxmox-backup-protocol")
         backup_id, bt = q["backup-id"], int(q["backup-time"])
         slot = (backup_id, bt)
+        if writing and self.owner_check_fails:
+            await self._http(writer, 400, {"message": f"backup owner check failed ({self.token} != other@pbs!tok)"}, raw=True)
+            return
         if writing:
             # like PBS, the snapshot directory is claimed when the session opens, not when it finishes
+            # and, as the real server does, a new snapshot must be strictly newer than the group's last one
+            newest = max(
+                [s.time for s in self.snapshots if s.backup_id == backup_id]
+                + [t for (b, t) in self.in_progress if b == backup_id],
+                default=0,
+            )
+            if self.strict_time and bt <= newest:
+                await self._http(writer, 400, {"message": "backup timestamp is older than last backup."}, raw=True)
+                return
+            if self.group_lock and any(b == backup_id for (b, _) in self.in_progress):
+                await self._http(
+                    writer, 400,
+                    {"message": f'unable to acquire backup group lock "/run/x/host-{backup_id}" while creating locked backup group'},
+                    raw=True,
+                )
+                return
             if slot in self.in_progress or any(s.backup_id == backup_id and s.time == bt for s in self.snapshots):
                 await self._http(writer, 400, {"message": "backup already exists"}, raw=True)
                 return
@@ -347,6 +384,11 @@ class FakePbs:
             c = self.chunks.get(q["digest"])
             if c is None:
                 return bad(404, "no such chunk")
+            if q["digest"] in self.zstd_chunks:
+                from compression import zstd
+
+                z = zstd.compress(self.zstd_chunks[q["digest"]])
+                return 200, bytes([49, 185, 88, 66, 111, 182, 163, 127]) + struct.pack("<I", zlib.crc32(z) & 0xFFFFFFFF) + z
             if self.corrupt_chunk_downloads:
                 payload = bytearray(c[12:])
                 payload[len(payload) // 2] ^= 0xFF

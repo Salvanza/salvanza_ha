@@ -18,8 +18,9 @@ import contextlib
 
 
 class FaultProxy:
-    def __init__(self, upstream_host: str, upstream_port: int):
+    def __init__(self, upstream_host: str, upstream_port: int, listen: str = "127.0.0.1"):
         self.upstream = (upstream_host, upstream_port)
+        self.listen = listen
         self.host = "127.0.0.1"
         self.port = 0
         self._server: asyncio.AbstractServer | None = None
@@ -45,7 +46,7 @@ class FaultProxy:
         self.down_bytes = 0
 
     async def start(self) -> None:
-        self._server = await asyncio.start_server(self._accept, self.host, 0)
+        self._server = await asyncio.start_server(self._accept, self.listen, getattr(self, "fixed_port", 0))
         self.port = self._server.sockets[0].getsockname()[1]
 
     async def stop(self) -> None:

@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncIterator, Callable, Coroutine
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.backup import (
     AgentBackup,
     BackupAgent,
     BackupAgentError,
     BackupNotFound,
-    OnProgressCallback,
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.storage import Store
@@ -19,6 +18,10 @@ from homeassistant.helpers.storage import Store
 from . import PbsConfigEntry
 from .const import DATA_BACKUP_AGENT_LISTENERS, DOMAIN
 from .pbs_client import PbsAuthError, PbsClient, PbsError, PbsNotFound
+
+if TYPE_CHECKING:
+    # Newer Home Assistant versions only: older ones neither export it nor pass on_progress.
+    from homeassistant.components.backup import OnProgressCallback
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -123,7 +126,7 @@ class PbsBackupAgent(BackupAgent):
         *,
         open_stream: Callable[[], Coroutine[Any, Any, AsyncIterator[bytes]]],
         backup: AgentBackup,
-        on_progress: OnProgressCallback,
+        on_progress: OnProgressCallback | None = None,
         **kwargs: Any,
     ) -> None:
         stream = await open_stream()
@@ -132,7 +135,7 @@ class PbsBackupAgent(BackupAgent):
                 stream,
                 backup.size,
                 backup.as_dict(),
-                on_progress=lambda n: on_progress(bytes_uploaded=n),
+                on_progress=(lambda n: on_progress(bytes_uploaded=n)) if on_progress else None,
             )
         except PbsError as err:
             raise _wrap(err) from err
@@ -172,6 +175,13 @@ class PbsBackupAgent(BackupAgent):
             await self._client.delete_snapshot(bt)
         except PbsNotFound as err:
             raise BackupNotFound(str(err)) from err
+        except PbsAuthError as err:
+            if "different API token" in str(err):
+                raise _wrap(err) from err
+            raise BackupAgentError(
+                f"{err}. Deleting needs a PBS role with Datastore.Prune (for example DatastorePowerUser) "
+                "for this token; with only DatastoreBackup, let a PBS prune job apply retention."
+            ) from err
         except PbsError as err:
             raise BackupAgentError(
                 f"{err}. Deleting needs a PBS role with Datastore.Prune (for example DatastorePowerUser) "
