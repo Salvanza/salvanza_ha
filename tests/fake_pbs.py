@@ -4,6 +4,7 @@ protocols, enough for the integration's client. Faults can be switched on per te
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -76,6 +77,9 @@ class FakePbs:
         self.drop_after_chunks: int | None = None  # kill the connection after n chunk uploads
         self.silent_after_chunks: int | None = None  # stop answering after n chunk uploads
         self.chunk_uploads = 0
+        self.in_progress: set[tuple[str, int]] = set()
+        self.corrupt_chunk_downloads = False  # serve chunks whose content is wrong but whose framing and CRC are valid
+        self.meta_reads = 0  # reader sessions that fetched the Home Assistant metadata blob
         self.sessions_open = 0
         self.sessions_max = 0
         self.host = "127.0.0.1"
@@ -119,7 +123,7 @@ class FakePbs:
                 await self._upgrade(reader, writer, url.path, q, headers["upgrade"])
                 return
             await self._rest(writer, method, url.path, q, body, headers)
-        except (asyncio.IncompleteReadError, ConnectionError):
+        except (asyncio.IncompleteReadError, ConnectionError, TimeoutError, OSError):
             pass
         finally:
             writer.close()
@@ -179,6 +183,13 @@ class FakePbs:
             return
         writing = proto.startswith("proxmox-backup-protocol")
         backup_id, bt = q["backup-id"], int(q["backup-time"])
+        slot = (backup_id, bt)
+        if writing:
+            # like PBS, the snapshot directory is claimed when the session opens, not when it finishes
+            if slot in self.in_progress or any(s.backup_id == backup_id and s.time == bt for s in self.snapshots):
+                await self._http(writer, 400, {"message": "backup already exists"}, raw=True)
+                return
+            self.in_progress.add(slot)
         snap = None
         if not writing:
             snap = next((s for s in self.snapshots if s.backup_id == backup_id and s.time == bt), None)
@@ -249,7 +260,7 @@ class FakePbs:
                     elif isinstance(ev, (h2.events.WindowUpdated, h2.events.RemoteSettingsChanged)):
                         wake_all()
                 await flush()
-        except (ConnectionError, asyncio.IncompleteReadError):
+        except (ConnectionError, asyncio.IncompleteReadError, TimeoutError, OSError):
             pass
         finally:
             for t in responders:
@@ -259,6 +270,10 @@ class FakePbs:
                     await t
                 except BaseException:  # noqa: BLE001, S110
                     pass
+            with contextlib.suppress(Exception):
+                writer.transport.abort()
+            if writing:
+                self.in_progress.discard(slot)
             self.sessions_open -= 1
 
     async def _dispatch(self, writing: bool, snap: Snapshot | None, state: dict, req: dict, conn):
@@ -325,10 +340,16 @@ class FakePbs:
             f = snap.files.get(q["file-name"])
             if f is None:
                 return bad(404, "no such file")
+            if q["file-name"] == "ha-backup.json.blob":
+                self.meta_reads += 1
             return 200, f
         if p == "/chunk" and method == "GET":
             c = self.chunks.get(q["digest"])
             if c is None:
                 return bad(404, "no such chunk")
+            if self.corrupt_chunk_downloads:
+                payload = bytearray(c[12:])
+                payload[len(payload) // 2] ^= 0xFF
+                c = BLOB_UNCOMPRESSED + struct.pack("<I", zlib.crc32(bytes(payload)) & 0xFFFFFFFF) + bytes(payload)
             return 200, c
         return bad(404, f"no route {p}")

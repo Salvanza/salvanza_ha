@@ -270,6 +270,11 @@ class H2Session:
         for st in self._streams.values():
             st["done"].set()
         self._wake()
+        try:
+            # A peer that stopped reading leaves writers stuck in drain(); aborting wakes them.
+            self._writer.transport.abort()
+        except Exception:  # noqa: BLE001, S110
+            pass
 
     async def _flush(self) -> None:
         data = self._conn.data_to_send()
@@ -299,15 +304,18 @@ class H2Session:
             await asyncio.sleep(PING_EVERY)
             if self._lost:
                 return
-            try:
-                self._conn.ping(b"salvanza")
-                await self._flush()
-            except (ConnectionError, OSError, h2.exceptions.ProtocolError) as err:
-                self._lose(f"connection error: {err}")
-                return
+            # The silence check comes first and the ping is written without drain(): a hung server stops
+            # reading, the send buffer fills, and waiting for it to empty would hang this watchdog too.
             if self._streams and time.monotonic() - self._last_rx > IDLE_LIMIT:
                 self._lose(f"nothing from the server for {IDLE_LIMIT} seconds")
-                self._writer.close()
+                return
+            try:
+                self._conn.ping(b"salvanza")
+                data = self._conn.data_to_send()
+                if data:
+                    self._writer.write(data)
+            except (ConnectionError, OSError, h2.exceptions.ProtocolError) as err:
+                self._lose(f"connection error: {err}")
                 return
 
     def _on_event(self, ev: h2.events.Event) -> None:
@@ -323,6 +331,7 @@ class H2Session:
         elif isinstance(ev, h2.events.StreamEnded):
             st = self._streams.get(ev.stream_id)
             if st:
+                st["ended"] = True
                 st["done"].set()
         elif isinstance(ev, h2.events.StreamReset):
             st = self._streams.get(ev.stream_id)
@@ -359,7 +368,7 @@ class H2Session:
         if body is not None:
             headers += [("content-type", content_type), ("content-length", str(len(body)))]
         sid = self._conn.get_next_available_stream_id()
-        st = {"status": 0, "body": bytearray(), "done": asyncio.Event(), "reset": False}
+        st = {"status": 0, "body": bytearray(), "done": asyncio.Event(), "reset": False, "ended": False}
         self._streams[sid] = st
         try:
             try:
@@ -375,8 +384,9 @@ class H2Session:
                 raise PbsConnectionLost(self._lost or str(err)) from err
         finally:
             self._streams.pop(sid, None)
-        if st["status"] == 0:
-            raise PbsConnectionLost(self._lost or "the stream was reset before an answer")
+        if not st["ended"]:
+            # Woken by a lost link or a reset, not by the end of the answer: whatever arrived is partial.
+            raise PbsConnectionLost(self._lost or "the stream was reset before the answer was complete")
         if st["status"] != 200:
             text = bytes(st["body"]).decode(errors="replace")
             if st["status"] in (401, 403):
@@ -522,8 +532,19 @@ class PbsClient:
         if size <= 0:
             raise PbsError("an empty backup cannot be stored")
         bt = backup_time or int(time.time())
-        sess = H2Session(self.cfg, "proxmox-backup-protocol-v1", "/api2/json/backup", _snapshot_query(self.cfg, bt))
-        await sess.open()
+        for _ in range(10):
+            sess = H2Session(self.cfg, "proxmox-backup-protocol-v1", "/api2/json/backup", _snapshot_query(self.cfg, bt))
+            try:
+                await sess.open()
+                break
+            except PbsError as err:
+                # Two backups started in the same second get the same snapshot time: take the next free second.
+                if backup_time is None and "already exists" in str(err):
+                    bt += 1
+                    continue
+                raise
+        else:
+            raise PbsError("no free snapshot time found")
         try:
             res = await sess.request(
                 "POST", "/fixed_index", body=json.dumps({"archive-name": ARCHIVE_NAME, "size": size}).encode()
@@ -575,8 +596,10 @@ class PbsClient:
                         await sem.acquire()
                         tg.create_task(worker(idx, bytes(buf)))
                         idx += 1
-            except* PbsError as group:
-                raise group.exceptions[0] from None
+            except BaseExceptionGroup as group:
+                # One failure (a PBS error, or HA's own stream breaking) is reported as itself, not as a group.
+                errs = group.exceptions
+                raise next((e for e in errs if isinstance(e, PbsError)), errs[0]) from None
             if total != size:
                 raise PbsError(f"the backup stream had {total} bytes, expected {size}")
             if idx != count or any(d is None for d in digests):
@@ -649,7 +672,12 @@ class PbsClient:
             digests = [index[4096 + i * 32 : 4096 + (i + 1) * 32].hex() for i in range(count)]
 
             async def fetch(digest: str) -> bytes:
-                return _unblob(await sess.request("GET", "/chunk", {"digest": digest}))
+                data = await asyncio.to_thread(_unblob, await sess.request("GET", "/chunk", {"digest": digest}))
+                # The frame's CRC only proves the bytes arrived as stored. The index digest proves they are the
+                # bytes that were backed up: a damaged chunk must fail the restore, never be restored silently.
+                if await asyncio.to_thread(lambda: hashlib.sha256(data).hexdigest()) != digest:
+                    raise PbsError(f"chunk {digest[:12]} does not match its digest (damaged on the server?)")
+                return data
 
             nxt = 0
             sent = 0
