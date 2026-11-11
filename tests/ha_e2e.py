@@ -3,14 +3,16 @@ manager into the real test PBS, and a fault proxy on the Mint VM between HA and 
 
     .venv\\Scripts\\python.exe tests\\ha_e2e.py [--big MB] [--only name,name]
 
-Needs: the integration deployed (tests/deploy_to_haos.ps1), the proxy running (tests/start_proxy_on_mint.ps1),
-.test-config.json. Prints results only, never a secret. Everything it creates is removed at the end."""
+Needs: the integration deployed to the test Home Assistant, tests/proxy_server.py running on a helper Linux VM
+between it and the test PBS, .test-config.json, and the environment variables SALVANZA_TEST_MINT and
+SALVANZA_TEST_HAOS (ssh targets, user@host). Prints results only, never a secret. Everything it creates is removed at the end."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
@@ -23,8 +25,12 @@ FULL = json.loads((ROOT / ".test-config.json").read_text())
 HA = FULL["ha"]
 H = {"Authorization": f"Bearer {HA['token']}"}
 BASE = HA["base"]
-MINT = "user@mint-host"
-HAOS = "root@haos-host"
+try:
+    MINT = os.environ["SALVANZA_TEST_MINT"]  # ssh target of the Linux helper VM that runs the fault proxy, user@host
+    HAOS = os.environ["SALVANZA_TEST_HAOS"]  # ssh target of the Home Assistant OS test VM, root@host
+except KeyError as err:
+    raise SystemExit(f"set {err.args[0]} (an ssh target, user@host) before running this test") from None
+MINT_HOST = MINT.split("@")[-1]
 FAULT_ID = "ha-e2e-fault"
 results: list[tuple[str, bool, str]] = []
 state: dict = {}
@@ -285,12 +291,12 @@ async def add_fault_entry(s) -> str:
     # an earlier run's restore can bring a proxy entry back: remove any before adding a fresh one
     async with s.get(BASE + "/api/config/config_entries/entry", headers=H) as r:
         for e in await r.json():
-            if e["domain"] == "salvanza_pbs_backup" and "mint-host" in e["title"]:
+            if e["domain"] == "salvanza_pbs_backup" and MINT_HOST in e["title"]:
                 async with s.delete(BASE + f"/api/config/config_entries/entry/{e['entry_id']}", headers=H):
                     pass
     async with s.post(BASE + "/api/config/config_entries/flow", headers=H, json={"handler": "salvanza_pbs_backup"}) as r:
         fid = (await r.json())["flow_id"]
-    body = {"host": "mint-host", "port": 18007, "datastore": FULL["datastore"], "namespace": "",
+    body = {"host": MINT_HOST, "port": 18007, "datastore": FULL["datastore"], "namespace": "",
             "auth_id": FULL["backup"]["auth_id"], "secret": FULL["backup"]["secret"], "backup_id": FAULT_ID}
     async with s.post(BASE + f"/api/config/config_entries/flow/{fid}", headers=H, json=body) as r:
         d = await r.json()

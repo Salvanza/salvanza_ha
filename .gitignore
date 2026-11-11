@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 .test-config.json
+# machine-specific helper scripts and addresses of the maintainer's own test machines
+tests/local/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/

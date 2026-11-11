@@ -3,11 +3,15 @@
 Never prints a secret."""
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 
-HOST = "user@pbs-host"
+try:
+    HOST = os.environ["SALVANZA_TEST_PBS_SSH"]  # ssh target of the test PBS, user@host
+except KeyError:
+    raise SystemExit("set SALVANZA_TEST_PBS_SSH (an ssh target, user@host) before running this") from None
 
 
 def ssh_cat(path: str) -> str:
@@ -29,7 +33,7 @@ if not fp:
 b_id, b_secret = token("/tmp/ha-token-backup.txt")
 f_id, f_secret = token("/tmp/ha-token-full.txt")
 cfg = {
-    "host": "pbs-host",
+    "host": HOST.split("@")[-1],
     "port": 8007,
     "datastore": "teststore",
     "fingerprint": fp.group(1),

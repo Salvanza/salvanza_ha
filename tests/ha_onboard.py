@@ -11,7 +11,9 @@ import aiohttp
 
 ROOT = Path(__file__).resolve().parent.parent
 CFGFILE = ROOT / ".test-config.json"
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://haos-host"
+if len(sys.argv) < 2:
+    raise SystemExit("usage: ha_onboard.py http://<address of the Home Assistant test instance>")
+BASE = sys.argv[1]
 CLIENT = BASE + "/"
 
 

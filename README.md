@@ -114,7 +114,7 @@ Diagnostics can be downloaded from the integration's page. Secrets and addresses
 
 * **Unit and integration tests** (`pytest`) run inside a Home Assistant test instance against an in-process fake Proxmox Backup Server (`tests/fake_pbs.py`) that follows the rules of the real one, and are run on GitHub for a spread of Home Assistant versions (`.github/workflows/tests.yml`).
 * **Fault injection**: a proxy (`tests/faultproxy.py`) cuts, stalls, slows and refuses the connection while transfers run, at many points, and every case must end clearly with nothing half-stored and the next attempt working.
-* **Against a real PBS** (`tests/live_suite.py`) and **on a real Home Assistant** (`tests/ha_e2e.py`, which also drives a restore from the PBS), by hand, with a test server of your own.
+* **Against a real PBS** (`tests/live_suite.py`) and **on a real Home Assistant** (`tests/ha_e2e.py`, which also drives a restore from the PBS), by hand, with a test server of your own. They take the addresses of your test machines from `.test-config.json` and the environment variables `SALVANZA_TEST_MINT`, `SALVANZA_TEST_HAOS` and `SALVANZA_TEST_PBS_SSH` (ssh targets such as `user@host`), and nothing about any particular network is stored in this repository.
 
 ```
 python -m venv .venv   # Python 3.14 for current Home Assistant releases
