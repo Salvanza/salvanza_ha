@@ -24,7 +24,7 @@ Home Assistant's backups are already compressed archives, and encrypted when you
 
 ## Compatibility
 
-Home Assistant **2025.2 and later**, every installation type. It is tested on a spread of releases from 2025.2 to the current one on Python 3.13 and 3.14 (see Testing below). It is tested against Proxmox Backup Server 4.2. It speaks the same backup protocol as the official client, so 3.x should work, but has not been tried.
+Home Assistant **2025.2 and later**, every installation type. The test suite passes on Home Assistant 2025.2, 2025.7, 2025.12, 2026.2, 2026.3, 2026.6, 2026.9 and 2026.10, on Python 3.13 and 3.14, and the integration has been run on a real Home Assistant OS 2026.11.0 including a restore (see Testing below). It is tested against Proxmox Backup Server 4.2. It speaks the same backup protocol as the official client, so 3.x should work, but has not been tried.
 
 ## Set up the Proxmox Backup Server
 
