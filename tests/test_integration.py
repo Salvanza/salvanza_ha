@@ -200,13 +200,15 @@ async def test_reconfigure_the_address(hass: HomeAssistant, pbs):
     result = await entry.start_reconfigure_flow(hass)
     assert result["type"] is FlowResultType.FORM and result["step_id"] == "reconfigure"
     result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {"host": "localhost", "port": pbs.port, "auth_id": pbs.token, "secret": pbs.secret}
+        result["flow_id"], {"host": "127.0.0.1", "port": pbs.port, "auth_id": pbs.token, "secret": pbs.secret}
     )
-    # "localhost" is the same self-signed server: the pinned certificate path is taken
+    # the test server has a self-signed certificate: the pinned certificate path is taken. (The address is a literal
+    # IPv4 one: a name such as "localhost" can resolve to IPv6 first, where the test server is not listening, and the
+    # test instance refuses other names.)
     assert result["type"] is FlowResultType.FORM and result["step_id"] == "fingerprint"
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     assert result["type"] is FlowResultType.ABORT and result["reason"] == "reconfigure_successful"
-    assert entry.data["host"] == "localhost"
+    assert entry.data["host"] == "127.0.0.1"
 
 
 async def test_diagnostics_hide_secrets(hass: HomeAssistant, pbs):
