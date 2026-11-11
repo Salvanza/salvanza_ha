@@ -1,28 +1,37 @@
-"""Draw the integration's brand icon (a stored-archive box with an arrow into it). No third-party marks."""
+"""Renders the integration's brand images from the Salvanza app icon (tools/salvanza-icon.svg, the same artwork as
+the app's window, desktop shortcut and installer): icon.png at 256 pixels and icon@2x.png at 512, transparent corners.
+Home Assistant shows the icon on the integration's card, in the backup locations and in the add-integration list.
 
+    .venv\\Scripts\\python.exe tools\\make_icon.py
+"""
+
+from __future__ import annotations
+
+import asyncio
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from playwright.async_api import async_playwright
 
-OUT = Path(__file__).resolve().parent.parent / "custom_components" / "salvanza_pbs_backup" / "brand"
-OUT.mkdir(parents=True, exist_ok=True)
-
-
-def draw(size: int) -> Image.Image:
-    s = size / 256
-    im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(im)
-    d.rounded_rectangle((8 * s, 8 * s, 248 * s, 248 * s), radius=52 * s, fill=(11, 94, 168, 255))
-    # box
-    d.rounded_rectangle((52 * s, 112 * s, 204 * s, 206 * s), radius=14 * s, fill=(255, 255, 255, 255))
-    d.rectangle((52 * s, 112 * s, 204 * s, 138 * s), fill=(206, 226, 244, 255))
-    d.rounded_rectangle((104 * s, 150 * s, 152 * s, 166 * s), radius=8 * s, fill=(11, 94, 168, 255))
-    # arrow down into the box
-    d.rectangle((118 * s, 40 * s, 138 * s, 98 * s), fill=(255, 209, 102, 255))
-    d.polygon([(96 * s, 92 * s), (160 * s, 92 * s), (128 * s, 126 * s)], fill=(255, 209, 102, 255))
-    return im
+HERE = Path(__file__).resolve().parent
+BRAND = HERE.parent / "custom_components" / "salvanza_pbs_backup" / "brand"
+SVG = (HERE / "salvanza-icon.svg").read_text(encoding="utf-8")
 
 
-draw(256).save(OUT / "icon.png")
-draw(512).save(OUT / "icon@2x.png")
-print("icons written to", OUT)
+async def main() -> None:
+    BRAND.mkdir(parents=True, exist_ok=True)
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(channel="msedge", headless=True)
+        for size, name in ((256, "icon.png"), (512, "icon@2x.png")):
+            page = await browser.new_page(viewport={"width": size, "height": size})
+            await page.set_content(
+                f"<html><body style='margin:0;background:transparent'>"
+                f"<div style='width:{size}px;height:{size}px'>{SVG.replace('<svg ', f'<svg width=\"{size}\" height=\"{size}\" ', 1)}</div>"
+                f"</body></html>"
+            )
+            await page.screenshot(path=str(BRAND / name), omit_background=True, clip={"x": 0, "y": 0, "width": size, "height": size})
+            await page.close()
+            print("wrote", BRAND / name)
+        await browser.close()
+
+
+asyncio.run(main())

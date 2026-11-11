@@ -15,6 +15,7 @@ from fake_pbs import Snapshot
 from test_integration import (  # noqa: F401  (fixtures and helpers shared with the integration tests)
     CHUNK,
     agent_for,
+    initialise_backup,
     make_backup,
     setup_entry,
     stream_of,

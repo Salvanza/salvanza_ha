@@ -27,7 +27,7 @@ for V in "$@"; do
   PLUG=$("$HOME/mx/bin/python" -m pip list 2>/dev/null | grep -i '^pytest-homeassistant-custom-component' | tr -s ' ' | cut -d' ' -f2)
   [ -z "$PLUG" ] && PLUG=$(uv pip list --python "$HOME/mx/bin/python" 2>/dev/null | grep -i '^pytest-homeassistant-custom-component' | tr -s ' ' | cut -d' ' -f2)
   cd "$HOME/mxsrc"
-  "$HOME/mx/bin/python" -m pytest -q --tb=short --show-capture=no -p no:cacheprovider >"$HOME/mxlogs/$V.test" 2>&1
+  "$HOME/mx/bin/python" -m pytest ${PYTEST_ARGS:--q --tb=short --show-capture=no} -p no:cacheprovider >"$HOME/mxlogs/$V.test" 2>&1
   rc=$?
   summary=$(grep -E "passed|failed|error" "$HOME/mxlogs/$V.test" | tail -1)
   [ -z "$summary" ] && summary="no summary: $(tail -3 "$HOME/mxlogs/$V.test" | tr '\n' ' ' | cut -c1-200)"

@@ -21,6 +21,23 @@ CHUNK = 4 * 1024 * 1024
 
 
 @pytest.fixture(autouse=True)
+def initialise_backup(hass):
+    """Home Assistant's own startup prepares the backup component's data on 2025.7 and later (the config flow
+    needs it too, as the integration depends on `backup`): a test instance has to do the same."""
+    try:
+        try:
+            from homeassistant.helpers.backup import async_initialize_backup
+        except ImportError:
+            from homeassistant.components.backup import async_initialize_backup
+
+        async_initialize_backup(hass)
+    except ImportError:
+        pass  # this version has no such step
+    except Exception:  # noqa: BLE001  (already initialised on this version)
+        pass
+
+
+@pytest.fixture(autouse=True)
 def use_test_session(monkeypatch, http, hass):
     """The tests use their own aiohttp session (a plain one cannot resolve names under the test plugin)."""
     import custom_components.salvanza_pbs_backup as pkg

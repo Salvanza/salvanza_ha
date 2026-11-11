@@ -1,4 +1,6 @@
-# Salvanza Home Assistant Connector for Proxmox Backup Server
+# Salvanza for Proxmox Backup Server - Connector for Home Assistant
+
+The Home Assistant integration of Salvanza for Proxmox Backup Server (in Home Assistant it is simply called Salvanza for Proxmox Backup Server). It works on its own: you do not need the Salvanza backup client for your computers to use it.
 
 Store your Home Assistant backups on a [Proxmox Backup Server](https://www.proxmox.com/en/products/proxmox-backup-server) (PBS), and restore them from it.
 
@@ -10,6 +12,8 @@ The connector adds your PBS as a **backup location** in Home Assistant, next to 
 
 Restoring, downloading and deleting work from Settings, System, Backups like any other location. It works on every installation type (Home Assistant OS, Container, Core and Supervised) and on every CPU, because it is plain Python and needs no extra program.
 
+![The PBS next to "This system" in a backup's locations](docs/screenshots/07-backup-details.png)
+
 > This is not an official Proxmox or Home Assistant product. Proxmox is a trademark of Proxmox Server Solutions GmbH.
 
 ## What you get on the server
@@ -17,6 +21,10 @@ Restoring, downloading and deleting work from Settings, System, Backups like any
 Each Home Assistant backup is one snapshot in a backup group `host/<backup id>` (the backup id defaults to the name of your Home Assistant location). The snapshot appears in the PBS web interface with a comment such as "Home Assistant 2026.11.0 backup: Automatic backup 2026.11.0". Your PBS then does what it does for everything else: retention by prune jobs, verification, garbage collection and sync to another server.
 
 Home Assistant's backups are already compressed archives, and encrypted when you set a backup password in Home Assistant. For that reason the PBS cannot deduplicate them much. The value is central, verified, offsite-able storage with the rest of your backups, not space saving.
+
+## Compatibility
+
+Home Assistant **2025.2 and later**, every installation type. It is tested on a spread of releases from 2025.2 to the current one on Python 3.13 and 3.14 (see Testing below). It is tested against Proxmox Backup Server 4.2. It speaks the same backup protocol as the official client, so 3.x should work, but has not been tried.
 
 ## Set up the Proxmox Backup Server
 
@@ -43,7 +51,7 @@ Which role:
 
 To keep Home Assistant in its own area of the datastore, make a namespace and grant the role on `/datastore/DATASTORE/NAMESPACE` instead.
 
-Use one token for each Home Assistant. PBS records which token wrote a snapshot and only that token may delete it.
+**Use one token for each Home Assistant, and keep it.** PBS records which token wrote a backup group, and only that token may add to it or delete from it. If you later make a new token with a different name for the same Backup ID, the connector tells you the group belongs to another token: either keep using the first token, or choose a new Backup ID for the new one.
 
 ## Install
 
@@ -53,17 +61,36 @@ Use one token for each Home Assistant. PBS records which token wrote a snapshot 
 
 ## Set up in Home Assistant
 
-1. Settings, Devices and services, Add integration, **Salvanza Home Assistant Connector for Proxmox Backup Server**.
-2. Enter the server address and port (8007), the datastore, an optional namespace, the API token ID (`homeassistant@pbs!ha`) and its secret.
+1. Settings, Devices and services, Add integration, search for **Salvanza**.
+
+   ![Add integration](docs/screenshots/01-add-integration.png)
+
+2. Enter the server address and port (8007), the datastore, an optional namespace, the API token ID (`homeassistant@pbs!ha`) and its secret. The connection is tested, and a namespace that does not exist is reported here.
+
+   ![The connection details](docs/screenshots/02-connection-details.png)
+
 3. If the server's certificate is self-signed, which is the PBS default, the next screen shows its **fingerprint**. Compare it with the one in the PBS web interface (Dashboard, Show Fingerprint) and continue. The fingerprint is stored. If the certificate ever changes, the connection stops until you confirm the new one under Reconfigure.
-4. Settings, System, Backups: switch the new location on under Automatic backups, and choose how many backups to keep.
+
+   ![Trust this server](docs/screenshots/03-fingerprint.png)
+
+4. Settings, System, Backups, Automatic backups: switch the new location on under Locations, and choose how many backups to keep.
+
+   ![Locations for automatic backups](docs/screenshots/05-backup-settings.png)
+
+The backups on the server then show in the list with the PBS as one of their locations:
+
+![My backups](docs/screenshots/06-backups-list.png)
 
 Changing the address or the token later: the integration's menu, Reconfigure. A refused token starts a re-authentication prompt.
 
-## Limits to know
+## How it behaves
 
-* A backup is stored as it is made. A transfer that is cut off leaves nothing on the server and is tried again at the next backup.
+* A backup is stored as it is made. A transfer that is cut off leaves nothing on the server and is tried again at the next backup. A hung connection is given up on after two minutes of silence instead of waiting for ever.
+* Every chunk read back is checked against its digest, so a damaged chunk fails the restore instead of being restored.
+* The PBS accepts one backup at a time per backup group. A second backup that starts while one is running waits for its turn (up to a minute), and one that starts in the same second as another gets the next free second.
+* The PBS wants each backup to be newer than the last one in its group. If this system's clock is a little behind the last backup the connector takes the next free second; if it is far behind (more than ten minutes) it says so, because the clock needs fixing.
 * The first time the backup list is shown, each snapshot's description is read once and remembered.
+* Memory use stays small however big the backup is: about 100 MB more than idle while a 1 GB backup is stored.
 * PBS client side encryption is not used. Set a backup password in Home Assistant instead, it encrypts the archive before it leaves.
 * Backups made by other tools in the same group are ignored.
 
@@ -72,18 +99,27 @@ Changing the address or the token later: the integration's menu, Reconfigure. A 
 | Message | Meaning |
 |---|---|
 | The server refused this token, or it has no permission on the datastore | Wrong token, or only the user or only the token has a role on the datastore |
+| This backup group belongs to a different API token | The group was first written by another token: use that token, or choose another Backup ID |
 | The datastore or the namespace does not exist | Check the names, and that the namespace was created in PBS |
 | Home Assistant cannot delete old backups (repair notice) | The token lacks `Datastore.Prune`, see the roles above |
 | The server certificate does not match the pinned fingerprint | The server's certificate changed: check it, then Reconfigure |
+| This system's clock is behind the newest backup on the server | Fix the time on this Home Assistant |
+| Another backup session is still open for this backup group | A dropped connection the server has not noticed yet: try again in a few minutes |
+
+Known issue in Home Assistant itself (seen on Home Assistant OS 2026.11.0): restoring from a location other than "This system" fails with a `KeyError: '.cloud_backup'` in the Supervisor integration when the same backup is also still stored in "This system". Restore the local copy in that case. When the local copy is gone (the case a PBS is for), restoring from the PBS works.
 
 Diagnostics can be downloaded from the integration's page. Secrets and addresses are removed.
 
-## Development
+## Testing
+
+* **Unit and integration tests** (`pytest`) run inside a Home Assistant test instance against an in-process fake Proxmox Backup Server (`tests/fake_pbs.py`) that follows the rules of the real one, and are run on GitHub for a spread of Home Assistant versions (`.github/workflows/tests.yml`).
+* **Fault injection**: a proxy (`tests/faultproxy.py`) cuts, stalls, slows and refuses the connection while transfers run, at many points, and every case must end clearly with nothing half-stored and the next attempt working.
+* **Against a real PBS** (`tests/live_suite.py`) and **on a real Home Assistant** (`tests/ha_e2e.py`, which also drives a restore from the PBS), by hand, with a test server of your own.
 
 ```
-python -m venv .venv314   # Python 3.14 for Home Assistant 2026.11
+python -m venv .venv   # Python 3.14 for current Home Assistant releases
 pip install pytest-homeassistant-custom-component pytest-asyncio h2
 pytest
 ```
 
-The tests run the integration inside a Home Assistant test instance against an in-process fake Proxmox Backup Server (`tests/fake_pbs.py`). Licence: GPL-3.0 or later.
+Licence: GPL-3.0 or later.

@@ -69,7 +69,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: PbsConfigEntry) -> bool:
         for listener in hass.data.get(DATA_BACKUP_AGENT_LISTENERS, []):
             listener()
 
-    entry.async_on_unload(entry.async_on_state_change(_notify_backup_listeners))
+    on_state_change = getattr(entry, "async_on_state_change", None)
+    if on_state_change is not None:
+        entry.async_on_unload(on_state_change(_notify_backup_listeners))
+    else:
+        # Older Home Assistant has no state-change hook: tell the backup manager now, and again once
+        # the entry has been unloaded (a moment later, when it no longer counts as loaded).
+        _notify_backup_listeners()
+
+        def _notify_once_unloaded() -> None:  # returns None: older Home Assistant awaits whatever it returns
+            hass.loop.call_soon(_notify_backup_listeners)
+
+        entry.async_on_unload(_notify_once_unloaded)
     return True
 
 

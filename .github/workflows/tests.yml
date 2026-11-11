@@ -1,0 +1,47 @@
+name: Tests
+
+# The unit and integration tests run inside a Home Assistant test instance against an in-process fake
+# Proxmox Backup Server (tests/fake_pbs.py), on a spread of Home Assistant versions: the oldest supported,
+# the last one on Python 3.13, a middle one, and the newest. The live tests (a real PBS), the end-to-end
+# run on a real Home Assistant and the fault-proxy runs need a lab and are run by hand (tests/).
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 4 * * 1"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv tool run ruff check custom_components
+
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { ha: "2025.2.5", python: "3.13" }   # the oldest supported
+          - { ha: "2026.2.3", python: "3.13" }   # the last on Python 3.13
+          - { ha: "2026.6.4", python: "3.14" }
+          - { ha: "latest", python: "3.14" }
+    name: Home Assistant ${{ matrix.ha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv venv --python ${{ matrix.python }} .venv
+      - name: Install
+        shell: bash
+        run: |
+          pkgs="pytest-homeassistant-custom-component pytest-asyncio h2"
+          if [ "${{ matrix.ha }}" != "latest" ]; then pkgs="homeassistant==${{ matrix.ha }} $pkgs"; fi
+          # zstd is built in from Python 3.14; older Pythons need the package the manifest asks for
+          if [ "${{ matrix.python }}" = "3.13" ]; then pkgs="$pkgs zstandard"; fi
+          # older Home Assistant releases pin an aiodns that breaks with the newest pycares
+          case "${{ matrix.ha }}" in 2025.*) pkgs="$pkgs pycares<5" ;; esac
+          uv pip install --python .venv/bin/python $pkgs
+      - run: .venv/bin/python -m pytest -q --tb=short -p no:cacheprovider

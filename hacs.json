@@ -1,5 +1,5 @@
 {
-  "name": "Salvanza Home Assistant Connector for Proxmox Backup Server",
-  "homeassistant": "2026.10.0",
+  "name": "Salvanza for Proxmox Backup Server - Connector for Home Assistant",
+  "homeassistant": "2025.2.0",
   "render_readme": true
 }

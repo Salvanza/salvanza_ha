@@ -244,17 +244,21 @@ async def s_slow(s, ws, a):
 
 
 async def s_restore(s, ws, a):
-    b = next(
-        (b for b in (await ws.call({"type": "backup/info"}))["result"]["backups"] if b["name"] == "e2e-plain"), None
-    )
-    if not b:  # the plain backup was deleted by the delete scenario: make a small one
-        b = await generate(ws, "e2e-restore", [LOCAL, a["pbs"]])
-        state.setdefault("made", []).append(b["backup_id"])
-    res = await ws.call(
-        {"type": "backup/restore", "backup_id": b["backup_id"], "agent_id": a["pbs"], "restore_database": True,
-         "restore_homeassistant": True, "restore_addons": [], "restore_folders": []}
-    )
-    assert res.get("success"), res
+    # The disaster case: the backup exists ONLY on the PBS (HA OS stages it temporarily and removes it again).
+    # (Restoring from PBS a backup that is also kept locally trips a KeyError '.cloud_backup' inside HA's own
+    # Supervisor integration, hassio/backup.py, whatever the backup location is: not this integration.)
+    b = await generate(ws, "e2e-restore", [a["pbs"]])
+    assert b and a["pbs"] in b["agents"], "setup: the PBS-only backup was not made"
+    assert LOCAL not in b["agents"], "setup: the backup is also kept locally"
+    state.setdefault("made", []).append(b["backup_id"])
+    try:
+        res = await ws.call(
+            {"type": "backup/restore", "backup_id": b["backup_id"], "agent_id": a["pbs"], "restore_database": True,
+             "restore_homeassistant": True, "restore_addons": [], "restore_folders": []}
+        )
+        assert res.get("success"), res
+    except (aiohttp.ClientError, TypeError, ValueError):
+        pass  # HA restarts itself to apply the restore and closes the websocket: expected
     # HA restarts itself: wait for it to go down and come back
     await asyncio.sleep(20)
     end = time.monotonic() + 300
@@ -269,10 +273,21 @@ async def s_restore(s, ws, a):
             pass
         await asyncio.sleep(5)
     assert up, "Home Assistant did not come back after the restore from PBS"
-    return "restore from the PBS copy ran and Home Assistant came back"
+    await asyncio.sleep(30)  # let the integrations set up again
+    async with Ws(s) as ws2:
+        listed = (await ws2.call({"type": "backup/info"}))["result"]["backups"]
+        assert any(x["backup_id"] == b["backup_id"] and a["pbs"] in x["agents"] for x in listed), \
+            "after the restore the backup is no longer listed from the PBS"
+    return "restored from the PBS-only copy, Home Assistant came back and still lists the PBS backups"
 
 
 async def add_fault_entry(s) -> str:
+    # an earlier run's restore can bring a proxy entry back: remove any before adding a fresh one
+    async with s.get(BASE + "/api/config/config_entries/entry", headers=H) as r:
+        for e in await r.json():
+            if e["domain"] == "salvanza_pbs_backup" and "mint-host" in e["title"]:
+                async with s.delete(BASE + f"/api/config/config_entries/entry/{e['entry_id']}", headers=H):
+                    pass
     async with s.post(BASE + "/api/config/config_entries/flow", headers=H, json={"handler": "salvanza_pbs_backup"}) as r:
         fid = (await r.json())["flow_id"]
     body = {"host": "mint-host", "port": 18007, "datastore": FULL["datastore"], "namespace": "",
@@ -335,6 +350,14 @@ async def main() -> int:
                         pass
             finally:
                 proxy("/heal")
+                for _ in range(60):  # HA may still be restarting after the restore
+                    try:
+                        async with s.get(BASE + "/api/", headers=H, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                            if r.status == 200:
+                                break
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await asyncio.sleep(5)
                 async with Ws(s) as ws2:
                     try:
                         if state.get("old_cfg"):

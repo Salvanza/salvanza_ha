@@ -2,7 +2,7 @@
   "config": {
     "step": {
       "user": {
-        "title": "Proxmox Backup Server",
+        "title": "Salvanza for Proxmox Backup Server",
         "description": "Home Assistant backups, the scheduled ones and the ones made before updates, can be stored on a Proxmox Backup Server. Use an API token with the DatastoreBackup role on the datastore. Give it Datastore.Prune as well (the DatastorePowerUser role) if Home Assistant should delete old backups itself.",
         "data": {
           "host": "Host name or address",
