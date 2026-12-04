@@ -18,6 +18,7 @@ First version meant for other people. Nothing is released yet.
 * A hung server is given up on after two minutes of silence. Before, the check could itself wait on the stuck connection.
 * An answer cut short by a lost connection is never taken for a whole one.
 * A failure of Home Assistant's own backup stream is reported as itself, not as an internal error.
+* A backup still being written is left out of the list until it finishes. Before, each refresh of Home Assistant's backup list during an upload tried to read it, was refused by the server, and logged a warning.
 * Backups started in the same second, or with the clock a little behind the last backup, take the next free second (the server wants each one newer than the last); a clock far behind is reported.
 * Backups for the same group wait for each other (the server allows one at a time) and say so if the group stays busy.
 * A backup group that belongs to a different API token is explained instead of failing with a bare 400.

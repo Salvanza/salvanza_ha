@@ -160,8 +160,12 @@ class FakePbs:
             elif not self._ns_ok(q):
                 await self._http(writer, 404, {"message": "namespace not found"}, raw=True)
             elif method == "GET":
+                # As PBS lists them: every file with its size, and a total size only once the
+                # manifest (index.json.blob) is there, i.e. once the backup has finished.
                 out = [
-                    {"backup-type": "host", "backup-id": s.backup_id, "backup-time": s.time, "size": sum(len(v) for v in s.files.values())}
+                    {"backup-type": "host", "backup-id": s.backup_id, "backup-time": s.time,
+                     "files": [{"filename": n, "size": len(v), "crypt-mode": "none"} for n, v in s.files.items()],
+                     **({"size": sum(len(v) for v in s.files.values())} if "index.json.blob" in s.files else {})}
                     for s in self.snapshots
                     if s.backup_id == q.get("backup-id")
                 ]

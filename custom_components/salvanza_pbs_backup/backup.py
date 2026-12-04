@@ -57,6 +57,18 @@ def _wrap(err: Exception) -> BackupAgentError:
     return BackupAgentError(f"Proxmox Backup Server error: {err}")
 
 
+def _finished(snap: dict) -> bool:
+    """Whether a snapshot from the server's list is complete.
+
+    PBS writes the manifest, index.json.blob, when a backup finishes. A snapshot that is still
+    being written is listed with only the files it has so far, no manifest and no size, and
+    reading it is refused until it finishes."""
+    files = snap.get("files")
+    if files is not None:
+        return any(f.get("filename") == "index.json.blob" for f in files)
+    return "size" in snap
+
+
 class PbsBackupAgent(BackupAgent):
     """One PBS datastore (and namespace, and backup group)."""
 
@@ -95,6 +107,10 @@ class PbsBackupAgent(BackupAgent):
         out: dict[str, tuple[int, AgentBackup]] = {}
         for s in snaps:
             key = str(s["backup-time"])
+            if not _finished(s):
+                # still being written (this agent's own upload, or another writer): it shows once it is finished
+                _LOGGER.debug("Snapshot %s is not finished yet, not listed", key)
+                continue
             if key not in meta:
                 try:
                     meta[key] = await self._client.read_meta(int(key))

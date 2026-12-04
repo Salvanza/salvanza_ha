@@ -141,8 +141,8 @@ async def test_metadata_is_read_once_then_cached(hass, pbs):
     agent = await agent_for(hass, entry)
     for i in range(5):
         pbs.snapshots.append(
-            Snapshot("home", 50_000 + i, {"x": b""})
-        )  # foreign snapshots: no HA metadata, must be skipped, and not re-read forever
+            Snapshot("home", 50_000 + i, {"x": b"", "index.json.blob": b"{}"})
+        )  # foreign finished snapshots: no HA metadata, must be skipped, and not re-read forever
     await put(agent, os.urandom(2000), "mine")
     reads0 = pbs.meta_reads
     for _ in range(3):
@@ -157,6 +157,25 @@ async def test_corrupt_metadata_blob_is_skipped_not_fatal(hass, pbs):
     await put(agent, os.urandom(2000), "good")
     pbs.snapshots.append(Snapshot("home", 60_000, {"ha-backup.json.blob": b"\x00" * 40, "index.json.blob": b"x"}))
     assert [b.backup_id for b in await agent.async_list_backups()] == ["good"]
+
+
+async def test_unfinished_snapshot_is_left_out_quietly(hass, pbs, caplog):
+    """HA lists backups while one is still being written (seen on a real PBS 4.2: reading the
+    unfinished snapshot is refused with 400). It is left out, without a warning and without a
+    read, and shows once its manifest is there."""
+    entry = await setup_entry(hass, pbs)
+    agent = await agent_for(hass, entry)
+    await put(agent, os.urandom(2000), "done")
+    writing = Snapshot("home", 70_000, {"backup.img.fidx": b"x", "ha-backup.json.blob": b"y"})
+    pbs.snapshots.append(writing)
+    reads0 = pbs.meta_reads
+    caplog.clear()
+    assert [b.backup_id for b in await agent.async_list_backups()] == ["done"]
+    assert pbs.meta_reads == reads0
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+    pbs.snapshots.remove(writing)
+    await put(agent, os.urandom(3000), "later")
+    assert {b.backup_id for b in await agent.async_list_backups()} == {"done", "later"}
 
 
 async def test_token_rotated_then_every_call_reports_the_refusal(hass, pbs):
