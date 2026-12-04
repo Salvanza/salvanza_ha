@@ -87,6 +87,8 @@ The backups on the server then show in the list with the PBS as one of their loc
 
 Changing the address or the token later: the integration's menu, Reconfigure. A refused token starts a re-authentication prompt.
 
+Each PBS connection is listed under Services on the integration's page (Settings, Devices and services, Salvanza for Proxmox Backup Server). The **Add service** button there adds another connection, for example a second PBS or another datastore, and each one becomes a backup location of its own. You do not need it for a single server.
+
 ## How it behaves
 
 * A backup is stored as it is made. A transfer that is cut off leaves nothing on the server and is tried again at the next backup. A hung connection is given up on after two minutes of silence instead of waiting for ever.
