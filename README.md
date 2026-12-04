@@ -55,7 +55,11 @@ To keep Home Assistant in its own area of the datastore, make a namespace and gr
 
 ## Install
 
-**With HACS:** HACS, three dots, Custom repositories, add this repository as an Integration, then download it and restart Home Assistant.
+From Home Assistant 2026.11 the community catalog is built in, as the Marketplace. Before 2026.11 it came from HACS, which you installed yourself. Use the one your Home Assistant has.
+
+**Home Assistant 2026.11 and later, with the Marketplace:** Settings, Marketplace, Add from link, enter `Salvanza/salvanza_ha` (or `https://github.com/Salvanza/salvanza_ha`) and Add. Open it in the list and Install, then Install again to confirm the version. The first time, the Marketplace asks you to connect GitHub and to accept that community projects are not reviewed by the Home Assistant project. The setup below opens straight after the install, with no restart; if Settings, System, Repairs asks for a restart, restart. After an update, restart Home Assistant.
+
+**Before Home Assistant 2026.11, with HACS:** HACS, three dots, Custom repositories, add this repository as an Integration, then download it and restart Home Assistant. When you update Home Assistant to 2026.11 or later, the Marketplace takes it over from HACS by itself.
 
 **By hand:** copy the folder `custom_components/salvanza_pbs_backup` into the `custom_components` folder of your Home Assistant configuration and restart.
 
