@@ -4,6 +4,10 @@ The Home Assistant integration of Salvanza for Proxmox Backup Server (in Home As
 
 Store your Home Assistant backups on a [Proxmox Backup Server](https://www.proxmox.com/en/products/proxmox-backup-server) (PBS), and restore them from it.
 
+[![Open the repository in the Marketplace of my Home Assistant](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=Salvanza&repository=salvanza_ha&category=integration)
+
+This is an integration, so it installs from the Marketplace (HACS before Home Assistant 2026.11), not from the app store. The button opens the Marketplace, or HACS on older Home Assistant. See [Install](#install).
+
 The connector adds your PBS as a **backup location** in Home Assistant, next to "This system". Everything Home Assistant backs up can go there:
 
 * the **automatic backups** on your schedule,
@@ -55,11 +59,13 @@ To keep Home Assistant in its own area of the datastore, make a namespace and gr
 
 ## Install
 
-From Home Assistant 2026.11 the community catalog is built in, as the Marketplace. Before 2026.11 it came from HACS, which you installed yourself. Use the one your Home Assistant has.
+From Home Assistant 2026.11 the community catalog is built in, as the Marketplace. Before 2026.11 it came from HACS, which you installed yourself. Use the one your Home Assistant has. This button opens this repository in the right one:
 
-**Home Assistant 2026.11 and later, with the Marketplace:** Settings, Marketplace, Add from link, enter `Salvanza/salvanza_ha` (or `https://github.com/Salvanza/salvanza_ha`) and Add. Open it in the list and Install, then Install again to confirm the version. The first time, the Marketplace asks you to connect GitHub and to accept that community projects are not reviewed by the Home Assistant project. The setup below opens straight after the install, with no restart; if Settings, System, Repairs asks for a restart, restart. After an update, restart Home Assistant.
+[![Open the repository in the Marketplace of my Home Assistant](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=Salvanza&repository=salvanza_ha&category=integration)
 
-**Before Home Assistant 2026.11, with HACS:** HACS, three dots, Custom repositories, add this repository as an Integration, then download it and restart Home Assistant. When you update Home Assistant to 2026.11 or later, the Marketplace takes it over from HACS by itself.
+**Home Assistant 2026.11 and later, with the Marketplace:** press the button, or Settings, Marketplace, Add from link, enter `Salvanza/salvanza_ha` (or `https://github.com/Salvanza/salvanza_ha`) and Add. Open it in the list and Install, then Install again to confirm the version. The first time, the Marketplace asks you to connect GitHub and to accept that community projects are not reviewed by the Home Assistant project. The setup below opens straight after the install, with no restart; if Settings, System, Repairs asks for a restart, restart. After an update, restart Home Assistant.
+
+**Before Home Assistant 2026.11, with HACS:** press the button, which opens this repository in HACS, then download it and restart Home Assistant. Without the button: HACS, three dots, Custom repositories, add this repository as an Integration. When you update Home Assistant to 2026.11 or later, the Marketplace takes it over from HACS by itself.
 
 **By hand:** copy the folder `custom_components/salvanza_pbs_backup` into the `custom_components` folder of your Home Assistant configuration and restart.
 
