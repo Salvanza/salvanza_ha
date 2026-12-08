@@ -6,8 +6,6 @@ Store your Home Assistant backups on a [Proxmox Backup Server](https://www.proxm
 
 [![Open the repository in the Marketplace of my Home Assistant](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=Salvanza&repository=salvanza_ha&category=integration)
 
-This is an integration, so it installs from the Marketplace (HACS before Home Assistant 2026.11), not from the app store. The button opens the Marketplace, or HACS on older Home Assistant. See [Install](#install).
-
 The connector adds your PBS as a **backup location** in Home Assistant, next to "This system". Everything Home Assistant backs up can go there:
 
 * the **automatic backups** on your schedule,
